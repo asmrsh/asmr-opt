@@ -11,11 +11,28 @@ make
 build/asmr-opt rules
 build/asmr-opt scan tests/fixture.s
 build/asmr-opt scan path/to/project
+build/asmr-opt discover tests/discover.s > build/DiscoveryProofs.lean
+lake env lean build/DiscoveryProofs.lean
 build/asmr-opt rewrite tests/fixture.s > optimized.s
 make check
 ```
 
 目录扫描递归处理小写扩展名 `.s`，跳过隐藏目录、`build/` 和符号链接，并报告无法处理的文件。单文件出错返回状态码 2。扫描会调用 GNU as 校验输入，改写还会校验输出，成功后才向标准输出写入源码。重定向时请使用单独的输出路径。
+
+## 自动搜索与证明
+
+`discover` 在直线代码中检查长度为 2 至 4 条的窗口，每个窗口使用至多 3 个通用寄存器。它枚举由这些寄存器和有限位移池构成的 0、1 或 2 条指令替换，按指令数选择严格更短的候选。位移池最多 4 个非零有符号 32 位值，来自窗口里的位移及其取负、求和和求差。支持寄存器 `movq`、`movl`、`notq`、`bswapq`、`xchgq` 和单基址 `leaq`。标签、控制流、栈操作和未建模指令均形成窗口边界。
+
+搜索用每个寄存器入口值作为符号执行。Lean 已证明，两个成功执行的窗口如果给全部寄存器算出相同的符号表达式，它们在任意初始状态下都会产生相同的寄存器、RFLAGS 和内存状态。每处命中输出一个 Lean 定理，`by decide` 在 Lean 内核中比较两个窗口的符号结果。搜索范围和化简能力决定能找到哪些替换。
+
+```sh
+build/asmr-opt discover path/to/file.s > build/Proofs.lean
+lake env lean -DwarningAsError=true build/Proofs.lean
+```
+
+对含外部 `.include` 的项目，可用 `build/asmr-opt discover path/to/project --fragments` 检查 `.s`、`.S` 和 `.inc` 中的显式 AT&T 指令。片段模式跳过宏体和明确标注的非 64 位 AT&T 区域。每份证明对应输出注释中的字面指令窗口。完整文件模式会用 GNU as 校验原文件，两种模式都会汇编校验生成的候选序列。命中报告写到标准错误，证明写到标准输出，源码保持原样。
+
+`tests/discover.s` 里的两个窗口均由搜索求解。其中一处把保存临时寄存器的三次复制缩成一次复制和一次交换，另一处把「复制、取反、重新复制」缩成一次复制。集成测试重新检验证明，并检查混淆 32 位零扩展和 64 位复制的错误证明会被拒绝。
 
 ## 规则
 

@@ -278,3 +278,55 @@ cat > "$tmp/exchange-boundaries.s" <<'ASM'
 ASM
 "$cli" rewrite "$tmp/exchange-boundaries.s" > "$tmp/exchange-boundaries.out"
 cmp "$tmp/exchange-boundaries.s" "$tmp/exchange-boundaries.out"
+
+"$cli" scan tests/discover.s > "$tmp/library"
+test ! -s "$tmp/library"
+"$cli" discover tests/discover.s > "$tmp/Certificate.lean" 2> "$tmp/discovery"
+test "$(grep -c '^theorem rewrite_' "$tmp/Certificate.lean")" -eq 2
+grep -q '3 → 2 instruction(s)' "$tmp/discovery"
+grep -q '3 → 1 instruction(s)' "$tmp/discovery"
+grep -q 'exchange' "$tmp/Certificate.lean"
+"${LAKE:-lake}" env lean -DwarningAsError=true "$tmp/Certificate.lean"
+
+cat >> "$tmp/Certificate.lean" <<'LEAN'
+example (s : State) : run [.mov .w32 .rax .rbx] s = run [.mov .w64 .rax .rbx] s := by
+  exact Symbolic.equivalent_of_signature _ _ (by decide) (by decide) s
+LEAN
+if "${LAKE:-lake}" env lean "$tmp/Certificate.lean" > "$tmp/invalid-proof" 2>&1; then
+    printf 'Expected Lean to reject a replacement that loses 32-bit zero extension\n' >&2
+    exit 1
+fi
+grep -iq 'decide.*proved' "$tmp/invalid-proof"
+
+mkdir "$tmp/fragment-sources"
+cat > "$tmp/fragment-sources/input.inc" <<'ASM'
+.include "external.inc"
+.macro example
+    movq %rax, %rdx
+    movq %rbx, %rax
+    movq %rdx, %rbx
+.endm
+.code32
+    movq %rax, %rdx
+    movq %rbx, %rax
+    movq %rdx, %rbx
+.code64
+    movq %rax, %rdx
+    movq %rbx, %rax
+    movq %rdx, %rbx
+ASM
+"$cli" discover "$tmp/fragment-sources" --fragments > "$tmp/Fragments.lean"
+test "$(grep -c '^theorem rewrite_' "$tmp/Fragments.lean")" -eq 1
+grep -q 'input.inc":12-14' "$tmp/Fragments.lean"
+"${LAKE:-lake}" env lean -DwarningAsError=true "$tmp/Fragments.lean"
+
+cat > "$tmp/algebra.s" <<'ASM'
+.text
+    notq %rax
+    leaq 7(%rax), %rax
+    notq %rax
+    ret
+ASM
+"$cli" discover "$tmp/algebra.s" > "$tmp/Algebra.lean"
+grep -q 'leaq -7(%rax), %rax' "$tmp/Algebra.lean"
+"${LAKE:-lake}" env lean -DwarningAsError=true "$tmp/Algebra.lean"

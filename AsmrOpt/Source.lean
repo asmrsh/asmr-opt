@@ -57,7 +57,7 @@ private def formatReg (width : Width) (reg : Reg) : String :=
   | some (_, q, l) => match width with | .w64 => q | .w32 => l
   | none => match width with | .w64 => "%rsp" | .w32 => "%esp"
 
-private def formatInstr : Instr → String
+def formatInstr : Instr → String
   | .mov .w64 src dst => s!"movq {formatReg .w64 src}, {formatReg .w64 dst}"
   | .mov .w32 src dst => s!"movl {formatReg .w32 src}, {formatReg .w32 dst}"
   | .complement reg => s!"notq {formatReg .w64 reg}"
@@ -151,6 +151,52 @@ private def parseLine (raw : String) : Except String SourceLine := do
     return untouched
   else
     throw s!"unsupported GAS line: {code}"
+
+def parseSource (text : String) : Except String (Array SourceLine) := do
+  let mut lines := #[]
+  for raw in text.splitOn "\n" do
+    let line ← (parseLine raw).mapError fun err => s!"{lines.size + 1}: {err}"
+    lines := lines.push line
+  return lines
+
+private def hasBlockComment : Bool → List Char → Bool
+  | _, [] => false
+  | false, '#' :: _ => false
+  | false, '/' :: '*' :: _ => true
+  | true, '\\' :: _ :: rest => hasBlockComment true rest
+  | quoted, '"' :: rest => hasBlockComment (!quoted) rest
+  | quoted, _ :: rest => hasBlockComment quoted rest
+
+/-- Read-only audit of literal AT&T instructions in files that need an external assembly context. -/
+def parseFragments (text : String) : Except String (Array SourceLine) := do
+  let rawLines := text.splitOn "\n"
+  if rawLines.any (fun line => hasBlockComment false line.toList) then
+    throw "block comments require a complete assembly unit"
+  let mut lines := #[]
+  let mut mode64 := true
+  let mut att := true
+  let mut macroDepth := 0
+  for raw in rawLines do
+    let code := trim (raw.takeWhile (· != '#')).toString
+    let directive := (words code).headD ""
+    if macroDepth == 0 then
+      match directive with
+      | ".code64" => mode64 := true
+      | ".code32" | ".code16" | ".code16gcc" => mode64 := false
+      | ".att_syntax" => att := true
+      | ".intel_syntax" => att := false
+      | _ => pure ()
+    if [".macro", ".irp", ".irpc", ".rept"].contains directive then
+      macroDepth := macroDepth + 1
+    else if directive == ".endm" || directive == ".endr" then
+      macroDepth := macroDepth - 1
+    let boundary : SourceLine := { original := raw }
+    if macroDepth > 0 || !mode64 || !att || directive == ".endm" || directive == ".endr" ||
+        (trim raw).startsWith "#" && !(trim raw).startsWith "# " then
+      lines := lines.push boundary
+    else
+      lines := lines.push ((parseLine raw).toOption.getD boundary)
+  return lines
 
 structure Finding where
   rule : Rule
@@ -252,12 +298,10 @@ structure Result where
   removed : Nat
 
 def optimize (text : String) : Except String Result := do
-  let mut lines := #[]
+  let lines ← parseSource text
   let mut search : Search := {}
-  for raw in text.splitOn "\n" do
-    let index := lines.size
-    let line ← (parseLine raw).mapError fun err => s!"{index + 1}: {err}"
-    lines := lines.push line
+  for index in [:lines.size] do
+    let line := lines[index]!
     if let some instr := line.instruction then
       if line.privateStack then
         search := { search with privatePushes := search.privatePushes.insert index }

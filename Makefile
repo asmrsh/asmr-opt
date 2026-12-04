@@ -10,7 +10,7 @@ all:
 
 check: all
 	$(LAKE) env lean -DwarningAsError=true tests/Axioms.lean
-	sh tests/integration.sh
+	LAKE="$(LAKE)" sh tests/integration.sh
 
 benchmark: all
 	build/asmr-opt rewrite tests/$(BENCHMARK).s > build/benchmark-rewritten.s

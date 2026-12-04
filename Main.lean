@@ -1,4 +1,4 @@
-import AsmrOpt.Source
+import AsmrOpt.Discovery
 
 open AsmrOpt
 open System (FilePath)
@@ -6,7 +6,8 @@ open System (FilePath)
 private def help : String :=
   "asmr-opt rules          List Lean theorem names\n" ++
   "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
-  "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n"
+  "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n" ++
+  "asmr-opt discover PATH [--fragments]   Search windows and print Lean certificates\n"
 
 private def readSource (file : FilePath) : IO String := do
   let bytes ← IO.FS.readBinFile file
@@ -43,7 +44,8 @@ private def scanFile (file : FilePath) : IO Nat := do
     IO.println s!"{file}:{match'.first}-{match'.last}  {match'.rule.theoremName}  -{match'.removed.length} instruction(s){stack}"
   return result.removed
 
-private partial def scanDir (dir : FilePath) : IO (Nat × Nat × Nat) := do
+private partial def scanDir (dir : FilePath) (extensions : List String)
+    (scan : FilePath → IO Nat) : IO (Nat × Nat × Nat) := do
   let mut scanned := 0
   let mut skipped := 0
   let mut removed := 0
@@ -53,20 +55,55 @@ private partial def scanDir (dir : FilePath) : IO (Nat × Nat × Nat) := do
       continue
     match (← entry.path.symlinkMetadata).type with
     | .dir =>
-      let (n, k, r) ← scanDir entry.path
+      let (n, k, r) ← scanDir entry.path extensions scan
       scanned := scanned + n
       skipped := skipped + k
       removed := removed + r
     | .file =>
-      if entry.path.extension == some "s" then
+      if (entry.path.extension).any extensions.contains then
         try
-          removed := removed + (← scanFile entry.path)
+          removed := removed + (← scan entry.path)
           scanned := scanned + 1
         catch err =>
           IO.eprintln s!"{entry.path}: skipped: {err}"
           skipped := skipped + 1
     | _ => pure ()
   return (scanned, skipped, removed)
+
+private def discoverFile (fragments : Bool) (next : IO.Ref Nat) (file : FilePath) : IO Nat := do
+  let source ← readSource file
+  let lines ← IO.ofExcept (if fragments then parseFragments source else parseSource source)
+  unless fragments do assemble source
+  let findings := Discovery.scan lines
+  if !findings.isEmpty then
+    let replacements := findings.toList.flatMap (fun hit => hit.rewrite.after)
+    assemble (".text\n" ++ String.join (replacements.map fun i => formatInstr i ++ "\n"))
+  for hit in findings do
+    let number ← next.get
+    IO.print (hit.certificate file.toString number)
+    next.set (number + 1)
+    IO.eprintln s!"{file}:{hit.first}-{hit.last}  {hit.before.length} → {hit.rewrite.after.length} instruction(s)"
+  return findings.size
+
+private def discoverPath (path : String) (fragments : Bool) : IO UInt32 := do
+  let next ← IO.mkRef 1
+  let file := FilePath.mk path
+  let discover := discoverFile fragments next
+  let kind := (← file.symlinkMetadata).type
+  unless kind == .dir || kind == .file do
+    throw <| IO.userError "expected a regular file or directory"
+  IO.print "import AsmrOpt\n\nopen AsmrOpt\n\n"
+  if fragments then
+    IO.eprintln "Fragment mode: proofs refer to literal instruction windows."
+  if kind == .dir then
+    let extensions := if fragments then ["s", "S", "inc"] else ["s"]
+    let (scanned, skipped, hits) ← scanDir file extensions discover
+    IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {hits} Lean certificate(s)"
+    if scanned == 0 && skipped > 0 then return 2
+  else
+    let hits ← discover file
+    IO.eprintln s!"{hits} Lean certificate(s)"
+  return 0
 
 def main (args : List String) : IO UInt32 := do
   try
@@ -79,13 +116,15 @@ def main (args : List String) : IO UInt32 := do
       let file := FilePath.mk path
       match (← file.symlinkMetadata).type with
       | .dir =>
-        let (scanned, skipped, removed) ← scanDir file
+        let (scanned, skipped, removed) ← scanDir file ["s"] scanFile
         IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {removed} removable instruction(s)"
         if scanned == 0 && skipped > 0 then return 2
       | .file =>
         let removed ← scanFile file
         IO.eprintln s!"{removed} removable instruction(s)"
       | _ => throw <| IO.userError "expected a regular file or directory"
+    | ["discover", path] => return ← discoverPath path false
+    | ["discover", path, "--fragments"] => return ← discoverPath path true
     | ["rewrite", path] =>
       let file := FilePath.mk path
       unless (← file.symlinkMetadata).type == .file do
