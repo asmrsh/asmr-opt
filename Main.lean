@@ -7,7 +7,7 @@ private def help : String :=
   "asmr-opt rules          List Lean theorem names\n" ++
   "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
   "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n" ++
-  "asmr-opt discover PATH [--fragments] [--gpu]   Search windows and print Lean certificates\n"
+  "asmr-opt discover PATH [--fragments] [--gpu] [--exhaustive] [--files-from]   Search windows and print Lean certificates\n"
 
 private def readSource (file : FilePath) : IO String := do
   let bytes ← IO.FS.readBinFile file
@@ -70,7 +70,7 @@ private partial def scanDir (dir : FilePath) (extensions : List String)
     | _ => pure ()
   return (scanned, skipped, removed)
 
-private def discoverFile (fragments : Bool) (next : IO.Ref Nat)
+private def discoverFile (fragments bidirectional : Bool) (next : IO.Ref Nat)
     (scan : Array SourceLine → IO (Array Discovery.Finding)) (file : FilePath) : IO Nat := do
   let source ← readSource file
   let lines ← IO.ofExcept (if fragments then parseFragments source else parseSource source)
@@ -81,25 +81,49 @@ private def discoverFile (fragments : Bool) (next : IO.Ref Nat)
     assemble (".text\n" ++ String.join (replacements.map fun i => formatInstr i ++ "\n"))
   for hit in findings do
     let number ← next.get
-    IO.print (hit.certificate file.toString number)
+    IO.print (hit.certificate file.toString number bidirectional)
     next.set (number + 1)
     IO.eprintln s!"{file}:{hit.first}-{hit.last}  {hit.before.length} → {hit.rewrite.after.length} instruction(s)"
   return findings.size
 
-private def discoverPath (path : String) (fragments : Bool)
+private def scanManifest (file : FilePath) (scan : FilePath → IO Nat) : IO (Nat × Nat × Nat) := do
+  let some manifest := String.fromUTF8? (← IO.FS.readBinFile file)
+    | throw <| IO.userError "expected a UTF-8 file list"
+  let mut scanned := 0
+  let mut skipped := 0
+  let mut hits := 0
+  let mut seen : Std.HashSet String := {}
+  for entry in manifest.splitOn (String.singleton (Char.ofNat 0)) do
+    unless entry.isEmpty || seen.contains entry do
+      seen := seen.insert entry
+      let source := FilePath.mk entry
+      try
+        unless (← source.symlinkMetadata).type == .file do
+          throw <| IO.userError "expected a regular file"
+        hits := hits + (← scan source)
+        scanned := scanned + 1
+      catch err =>
+        IO.eprintln s!"{source}: skipped: {err}"
+        skipped := skipped + 1
+  return (scanned, skipped, hits)
+
+private def discoverPath (path : String) (fragments fromManifest bidirectional : Bool)
     (scan : Array SourceLine → IO (Array Discovery.Finding)) : IO UInt32 := do
   let next ← IO.mkRef 1
   let file := FilePath.mk path
-  let discover := discoverFile fragments next scan
+  let discover := discoverFile fragments bidirectional next scan
+  if fromManifest && (← file.symlinkMetadata).type != .file then
+    throw <| IO.userError "expected a regular file containing the input paths"
   let kind := (← file.symlinkMetadata).type
   unless kind == .dir || kind == .file do
     throw <| IO.userError "expected a regular file or directory"
   IO.print "import AsmrOpt\n\nopen AsmrOpt\n\n"
   if fragments then
     IO.eprintln "Fragment mode: proofs refer to literal instruction windows."
-  if kind == .dir then
+  if kind == .dir || fromManifest then
     let extensions := if fragments then ["s", "S", "inc"] else ["s"]
-    let (scanned, skipped, hits) ← scanDir file extensions discover
+    let (scanned, skipped, hits) ← if fromManifest then scanManifest file discover
+      else scanDir file extensions discover
     IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {hits} Lean certificate(s)"
     if scanned == 0 && skipped > 0 then return 2
   else
@@ -126,15 +150,24 @@ def main (args : List String) : IO UInt32 := do
         IO.eprintln s!"{removed} removable instruction(s)"
       | _ => throw <| IO.userError "expected a regular file or directory"
     | "discover" :: path :: flags =>
-      let cpu := fun lines => pure (Discovery.scan lines)
-      let gpu := fun fragments => Gpu.withFilter
-        (fun filter => discoverPath path fragments (fun lines => Discovery.scanBatched lines filter))
-      match flags with
-      | [] => return ← discoverPath path false cpu
-      | ["--fragments"] => return ← discoverPath path true cpu
-      | ["--gpu"] => return ← gpu false
-      | ["--fragments", "--gpu"] | ["--gpu", "--fragments"] => return ← gpu true
-      | _ => throw <| IO.userError "expected discover PATH [--fragments] [--gpu]"
+      unless flags.all (fun flag => ["--fragments", "--gpu", "--exhaustive", "--files-from"].contains flag) &&
+          flags.eraseDups == flags do
+        throw <| IO.userError "expected discover PATH [--fragments] [--gpu] [--exhaustive] [--files-from]"
+      let fragments := flags.contains "--fragments"
+      let exhaustive := flags.contains "--exhaustive"
+      let fromManifest := flags.contains "--files-from"
+      if exhaustive || flags.contains "--gpu" then
+        return ← Gpu.withFilter fun filter => do
+          let totals ← IO.mkRef ({} : Discovery.Report)
+          if exhaustive then
+            IO.eprintln "Exhaustive bounds: 1–8 source instructions, at most 4 registers and 3 replacement instructions."
+          let status ← discoverPath path fragments fromManifest exhaustive fun lines => do
+            let (findings, report) ← Discovery.scanBatched lines exhaustive filter
+            totals.modify (fun total => total.merge report)
+            return findings
+          if exhaustive then IO.eprintln (← totals.get).line
+          return status
+      return ← discoverPath path fragments fromManifest false (fun lines => pure (Discovery.scan lines))
     | ["rewrite", path] =>
       let file := FilePath.mk path
       unless (← file.symlinkMetadata).type == .file do

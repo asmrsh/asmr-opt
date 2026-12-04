@@ -46,6 +46,22 @@ lake env lean -DwarningAsError=true build/GpuProofs.lean
 
 `make gpu` 默认生成 Ada GPU（`sm_89`）可运行的后端。其他架构可通过 `CUDA_ARCH` 指定设备对应的目标。CUDA 设备名、窗口数和候选数写到标准错误。 `make check-gpu` 对比同一批测试源码的 CPU 和 GPU 证明输出，并重新运行 Lean 检查。
 
+### GPU 有界穷举
+
+```sh
+build/asmr-opt discover .. --fragments --exhaustive > build/Exhaustive.lean 2> build/exhaustive.log
+lake env lean -DwarningAsError=true build/Exhaustive.lean
+
+rg --files -0 -g '*.s' -g '*.S' -g '*.inc' /path/to/source > build/sources.nul
+build/asmr-opt discover build/sources.nul --files-from --fragments --exhaustive \
+  > build/CorpusProofs.lean 2> build/corpus.log
+lake env lean -DwarningAsError=true build/CorpusProofs.lean
+```
+
+`--exhaustive` 启用 CUDA，枚举所有起点的 1 至 8 条连续指令窗口，包括彼此重叠的窗口。每个窗口最多使用 4 个寄存器，替换限于同一指令集合、窗口已有寄存器和最多 4 个派生位移。搜索 0 至 3 条指令且严格短于原窗口的替换。文件清单使用 NUL 分隔，支持路径中的空格。日志记录窗口数、寄存器超限数、枚举数、GPU 留下的候选数、Lean 证实数和未判定数。
+
+每个通过的候选都输出 `rewrite_N` 和 `reverse_N`。保留两个方向便于在目标 CPU 和实际输入上测量后选择。Lean 证明模型中的状态等价，指令数、机器码大小和运行时间须分别比较。相同指令数的替换、超过上限的窗口及指令模型之外的操作超出当前搜索范围。
+
 ## 规则
 
 源和目标均用 AT&T 的源操作数在前顺序。定理和可执行匹配器位于 [Rules.lean](AsmrOpt/Rules.lean) 和 [Stack.lean](AsmrOpt/Stack.lean)。规则表列出每条替换的推导依据和相关参考资料。
@@ -108,3 +124,5 @@ GCC 的栈调整合并 pass 明确跳过先分配再释放的情况。Zilles 的
 `make benchmark` 使用 Hyperfine 对比同一个 8000 万次迭代的循环。它每次迭代移除两条 `notq` 和两条 `bswapq`。在 i9-12900HX 上，15 次测量均值从 106.9 ms 降至 20.4 ms。该结果针对这个循环，实际程序的收益取决于 CPU 和指令上下文。
 
 `make benchmark BENCHMARK=lea-benchmark` 把循环内 3 条 `leaq` 合为 1 条，循环体缩短 8 字节。在同一台 i9-12900HX 上分别绑到性能核和能效核，各测量 25 次。性能核均值为 17.0 → 17.2 ms，没有观测到加速。能效核均值为 67.6 → 23.0 ms，约加速 2.9 倍。
+
+`python3 tests/bench-asff.py ../asff --cpu 8 --cpu 17` 比较 ASFF `asff_saf_split_stmt` 原实现和两种通过 Lean 检查的 `movq` / `xchgq` 替换。测试从 ASFF 源码提取函数，用两组输入比较每次调用的耗时并校验解析结果。CPU 编号应按本机拓扑调整。在 i9-12900HX 的混合输入测量中，两个较短版本在性能核上多用约 1.7% 至 2.1% 的时间，在能效核上多用约 2.4%。同一次实验中，性能核处理短指令时，两个较短版本分别少用约 2.5% 和 2.1% 的时间。

@@ -30,14 +30,17 @@ private def parseDisp (raw : String) : Option Disp32 := do
 
 private def parseInstr (op operands : String) : Option Instr := do
   match op.toLower with
-  | "xchgq" =>
+  | "xchgq" | "xchg" =>
     let [a, b] := operands.splitOn "," | none
     return .exchange (← parseReg .w64 a) (← parseReg .w64 b)
-  | "movq" | "movl" =>
-    let width := if op.toLower == "movq" then Width.w64 else Width.w32
+  | "movq" | "movl" | "mov" =>
     let [src, dst] := operands.splitOn "," | none
-    return .mov width (← parseReg width src) (← parseReg width dst)
-  | "leaq" =>
+    let move width := do return Instr.mov width (← parseReg width src) (← parseReg width dst)
+    match op.toLower with
+    | "movq" => move .w64
+    | "movl" => move .w32
+    | _ => move .w64 <|> move .w32
+  | "leaq" | "lea" =>
     let [address, dst] := operands.splitOn "," | none
     let [offset, base] := (trim address).splitOn "(" | none
     unless base.endsWith ")" do none
@@ -48,8 +51,8 @@ private def parseInstr (op operands : String) : Option Instr := do
     return .lea (← parseReg .w64 base) (← parseReg .w64 dst) disp
   | "pushq" => return .push (← parseReg .w64 operands)
   | "popq" => return .pop (← parseReg .w64 operands)
-  | "notq" => return .complement (← parseReg .w64 operands)
-  | "bswapq" => return .bswap (← parseReg .w64 operands)
+  | "notq" | "not" => return .complement (← parseReg .w64 operands)
+  | "bswapq" | "bswap" => return .bswap (← parseReg .w64 operands)
   | _ => none
 
 private def formatReg (width : Width) (reg : Reg) : String :=
@@ -159,24 +162,27 @@ def parseSource (text : String) : Except String (Array SourceLine) := do
     lines := lines.push line
   return lines
 
-private def hasBlockComment : Bool → List Char → Bool
-  | _, [] => false
-  | false, '#' :: _ => false
-  | false, '/' :: '*' :: _ => true
-  | true, '\\' :: _ :: rest => hasBlockComment true rest
-  | quoted, '"' :: rest => hasBlockComment (!quoted) rest
-  | quoted, _ :: rest => hasBlockComment quoted rest
+private def maskBlockComments : Bool → Bool → List Char → List Char → String × Bool
+  | inside, _, acc, [] => (String.ofList acc.reverse, inside)
+  | true, _, acc, '*' :: '/' :: rest => maskBlockComments false false (' ' :: ' ' :: acc) rest
+  | true, _, acc, _ :: rest => maskBlockComments true false (' ' :: acc) rest
+  | false, false, acc, '/' :: '*' :: rest => maskBlockComments true false (' ' :: ' ' :: acc) rest
+  | false, true, acc, '\\' :: escaped :: rest =>
+    maskBlockComments false true (escaped :: '\\' :: acc) rest
+  | false, quoted, acc, '"' :: rest => maskBlockComments false (!quoted) ('"' :: acc) rest
+  | false, false, acc, '#' :: rest => (String.ofList (acc.reverse ++ '#' :: rest), false)
+  | false, quoted, acc, c :: rest => maskBlockComments false quoted (c :: acc) rest
 
 /-- Read-only audit of literal AT&T instructions in files that need an external assembly context. -/
 def parseFragments (text : String) : Except String (Array SourceLine) := do
-  let rawLines := text.splitOn "\n"
-  if rawLines.any (fun line => hasBlockComment false line.toList) then
-    throw "block comments require a complete assembly unit"
   let mut lines := #[]
+  let mut insideComment := false
   let mut mode64 := true
   let mut att := true
   let mut macroDepth := 0
-  for raw in rawLines do
+  for sourceLine in text.splitOn "\n" do
+    let (raw, stillInside) := maskBlockComments insideComment false [] sourceLine.toList
+    insideComment := stillInside
     let code := trim (raw.takeWhile (· != '#')).toString
     let directive := (words code).headD ""
     if macroDepth == 0 then

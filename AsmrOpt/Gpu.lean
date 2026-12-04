@@ -22,7 +22,7 @@ private def filter (input output : IO.FS.Handle) (windows : Array Discovery.Wind
     IO (Array (List Nat)) := do
   let mut request := #[s!"{windows.size}\n"]
   for window in windows do
-    request := request.push s!"{window.before.length} {window.pool.size}\n"
+    request := request.push s!"{window.before.length} {window.pool.size} {window.limit}\n"
     for i in window.before do
       request := request.push (← encode window i)
     for i in window.pool do
