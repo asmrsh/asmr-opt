@@ -3,7 +3,7 @@ import AsmrOpt.Rules
 namespace AsmrOpt
 
 def Instr.stackIndependent : Instr → Prop
-  | .mov _ src dst | .lea src dst _ => src ≠ .rsp ∧ dst ≠ .rsp
+  | .mov _ src dst | .lea src dst _ | .exchange src dst => src ≠ .rsp ∧ dst ≠ .rsp
   | .complement dst | .bswap dst => dst ≠ .rsp
   | _ => False
 
@@ -28,6 +28,18 @@ private theorem step_write_rsp (i : Instr) (s : State) (sp : BitVec 64)
   | bswap dst =>
     simp only [step, read_write_other _ _ _ _ independent]
     exact write_commute _ _ _ _ _ (Ne.symm independent)
+  | exchange a b =>
+    obtain ⟨ha, hb⟩ := independent
+    by_cases hab : a = b
+    · subst b
+      simp [step]
+    simp only [step, write, State.mk.injEq, and_true]
+    funext r
+    by_cases hr : r = .rsp
+    · subst r
+      simp [swapRegister, Ne.symm ha, Ne.symm hb]
+    · by_cases ra : r = a <;> by_cases rb : r = b <;>
+        simp [swapRegister, hr, ra, rb, ha, hb, Ne.symm hab]
   | stackAdjust _ | push _ | pop _ => contradiction
 
 private theorem run_write_rsp (body : List Instr) (s : State) (sp : BitVec 64)

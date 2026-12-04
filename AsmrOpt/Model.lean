@@ -20,6 +20,7 @@ inductive Instr where
   | mov (width : Width) (src dst : Reg)
   | complement (dst : Reg)
   | bswap (dst : Reg)
+  | exchange (a b : Reg)
   | lea (base dst : Reg) (disp : Disp32)
   | stackAdjust (disp : Disp32)
   | push (src : Reg)
@@ -124,11 +125,54 @@ theorem load64_store64 (memory : BitVec 64 → BitVec 8) (base value : BitVec 64
   simp only [BitVec.add_comm base, BitVec.add_sub_cancel, BitVec.sub_self]
   bv_decide
 
+def swapRegister (a b r : Reg) : Reg :=
+  if r = a then b else if r = b then a else r
+
+@[simp] theorem swapRegister_self (a r : Reg) : swapRegister a a r = r := by
+  by_cases h : r = a <;> simp [swapRegister, h]
+
+theorem swapRegister_comm (a b r : Reg) : swapRegister a b r = swapRegister b a r := by
+  by_cases ha : r = a <;> by_cases hb : r = b <;> simp_all [swapRegister]
+
+@[simp] theorem swapRegister_twice (a b r : Reg) :
+    swapRegister a b (swapRegister a b r) = r := by
+  by_cases equal : a = b
+  · subst b
+    simp
+  by_cases ha : r = a
+  · subst r
+    simp [swapRegister, Ne.symm equal]
+  by_cases hb : r = b
+  · subst r
+    simp [swapRegister, Ne.symm equal]
+  · simp [swapRegister, ha, hb]
+
+theorem swapRegister_conjugate (a b c d r : Reg) :
+    swapRegister a b (swapRegister c d (swapRegister a b r)) =
+      swapRegister (swapRegister a b c) (swapRegister a b d) r := by
+  have equivalent (s : Reg) : swapRegister a b r = s ↔ r = swapRegister a b s := by
+    constructor
+    · intro h
+      simpa using congrArg (swapRegister a b) h
+    · intro h
+      simpa using congrArg (swapRegister a b) h
+  change swapRegister a b (if swapRegister a b r = c then d
+    else if swapRegister a b r = d then c else swapRegister a b r) =
+    (if r = swapRegister a b c then swapRegister a b d
+     else if r = swapRegister a b d then swapRegister a b c else r)
+  simp only [equivalent c, equivalent d]
+  split
+  · rfl
+  · split
+    · rfl
+    · exact swapRegister_twice a b r
+
 def step (i : Instr) (s : State) : State :=
   match i with
   | .mov width src dst => write s dst (moveValue width (s.gpr src))
   | .complement dst => write s dst (~~~s.gpr dst)
   | .bswap dst => write s dst (reverseBytes (s.gpr dst))
+  | .exchange a b => { s with gpr := fun r => s.gpr (swapRegister a b r) }
   | .lea base dst disp => write s dst (s.gpr base + BitVec.ofInt 64 disp.val)
   | .stackAdjust disp => write s .rsp (s.gpr .rsp + BitVec.ofInt 64 disp.val)
   | .push src =>

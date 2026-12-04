@@ -91,11 +91,59 @@ theorem fuseLeaAroundNot64 (r : Reg) (a b : Disp32) (fits : FitsDisp32 (b.val - 
   simp [run, step, add_complement_add, BitVec.sub_eq_add_neg, Int.sub_eq_add_neg,
     BitVec.ofInt_add, BitVec.ofInt_neg]
 
+theorem dropSelfExchange64 (r : Reg) (s : State) :
+    run [.exchange r r] s = run [] s := by
+  cases s
+  simp [run, step]
+
+theorem dropDoubleExchange64 (a b : Reg) (s : State) :
+    run [.exchange a b, .exchange a b] s = run [] s := by
+  cases s
+  simp [run, step]
+
+theorem dropExchangeAfterCopy64 (src dst : Reg) (s : State) :
+    run [.mov .w64 src dst, .exchange src dst] s = run [.mov .w64 src dst] s := by
+  by_cases same : src = dst
+  · subst dst
+    cases s
+    simp [run, step, moveValue]
+  simp only [run, List.foldl_cons, List.foldl_nil, step, moveValue, write, State.mk.injEq, and_true]
+  funext r
+  by_cases ha : r = src <;> by_cases hb : r = dst <;> simp_all [swapRegister]
+
+theorem fuseExchangeThenCopy64 (src dst : Reg) (s : State) :
+    run [.exchange src dst, .mov .w64 src dst] s = run [.mov .w64 dst src] s := by
+  by_cases same : src = dst
+  · subst dst
+    cases s
+    simp [run, step, moveValue]
+  simp only [run, List.foldl_cons, List.foldl_nil, step, moveValue, write, State.mk.injEq, and_true]
+  funext r
+  by_cases ha : r = src <;> by_cases hb : r = dst <;> simp_all [swapRegister]
+
+theorem fuseExchangeConjugation64 (a b c d : Reg) (s : State) :
+    run [.exchange a b, .exchange c d, .exchange a b] s =
+      run [.exchange (swapRegister a b c) (swapRegister a b d)] s := by
+  simp [run, step, swapRegister_conjugate]
+
+private def SameExchange (a b c d : Reg) : Prop :=
+  (c = a ∧ d = b) ∨ (c = b ∧ d = a)
+  deriving Decidable
+
+private theorem sameExchange_step {a b c d : Reg} (same : SameExchange a b c d) (s : State) :
+    step (.exchange c d) s = step (.exchange a b) s := by
+  rcases same with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+  · rfl
+  · simp only [step, State.mk.injEq, and_true]
+    funext r
+    rw [swapRegister_comm]
+
 inductive Rule where
   | selfMov64 | duplicateMov | overwrittenMov | copyBack64 | doubleNot64 | doubleBswap64
   | zeroLea64 | lea64 | movLea64 | notCopy64 | bswapCopy64
   | notBswap64 | bswapNot64 | notLea64 | equalLeaNot64 | leaNot64
   | emptyStackFrame64 | privateStackPushPop64
+  | selfExchange64 | doubleExchange64 | copyExchange64 | exchangeCopy64 | exchangeConjugation64
 
 def Rule.theoremName : Rule → String
   | .selfMov64 => "dropSelfMov64"
@@ -116,12 +164,18 @@ def Rule.theoremName : Rule → String
   | .leaNot64 => "fuseLeaAroundNot64"
   | .emptyStackFrame64 => "dropEmptyStackFrame64"
   | .privateStackPushPop64 => "dropPrivateStackPushPop64"
+  | .selfExchange64 => "dropSelfExchange64"
+  | .doubleExchange64 => "dropDoubleExchange64"
+  | .copyExchange64 => "dropExchangeAfterCopy64"
+  | .exchangeCopy64 => "fuseExchangeThenCopy64"
+  | .exchangeConjugation64 => "fuseExchangeConjugation64"
 
 def Rule.all : List Rule :=
   [.selfMov64, .duplicateMov, .overwrittenMov, .copyBack64, .doubleNot64, .doubleBswap64,
    .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64,
    .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64,
-   .emptyStackFrame64, .privateStackPushPop64]
+   .emptyStackFrame64, .privateStackPushPop64,
+   .selfExchange64, .doubleExchange64, .copyExchange64, .exchangeCopy64, .exchangeConjugation64]
 
 inductive Retain where
   | neither | first | second | replaceSecond (instruction : Instr)
@@ -159,6 +213,12 @@ def single (i : Instr) : Option (SingleRewrite i) :=
       some ⟨.zeroLea64, by
         obtain ⟨rfl, zero⟩ := same
         exact dropZeroLea64 _ disp zero⟩
+    else none
+  | .exchange a b =>
+    if same : a = b then
+      some ⟨.selfExchange64, by
+        subst b
+        exact dropSelfExchange64 a⟩
     else none
   | _ => none
 
@@ -204,6 +264,24 @@ def pair (first second : Instr) : Option (PairRewrite first second) :=
         obtain ⟨_, _⟩ := same
         subst base out
         exact fuseMovLea64 src dst disp⟩
+    else none
+  | .exchange a b, .exchange c d =>
+    if same : SameExchange a b c d then
+      some ⟨.doubleExchange64, .neither, fun s => by
+        simpa only [run, List.foldl_cons, List.foldl_nil, Retain.code, sameExchange_step same]
+          using dropDoubleExchange64 a b s⟩
+    else none
+  | .mov .w64 src dst, .exchange a b =>
+    if same : SameExchange src dst a b then
+      some ⟨.copyExchange64, .first, fun s => by
+        simpa only [run, List.foldl_cons, List.foldl_nil, Retain.code, sameExchange_step same]
+          using dropExchangeAfterCopy64 src dst s⟩
+    else none
+  | .exchange a b, .mov .w64 src dst =>
+    if same : SameExchange src dst a b then
+      some ⟨.exchangeCopy64, .replaceSecond (.mov .w64 dst src), fun s => by
+        simpa only [run, List.foldl_cons, List.foldl_nil, Retain.code, sameExchange_step same]
+          using fuseExchangeThenCopy64 src dst s⟩
     else none
   | _, _ => none
 
@@ -282,6 +360,13 @@ def triple (first middle last : Instr) : Option (TripleRewrite first middle last
           subst base₁ dst₁ base₂ dst₂
           exact fuseLeaAroundNot64 r a b fits⟩
       else none
+    else none
+  | .exchange a b, .exchange c d, .exchange e f =>
+    if same : SameExchange a b e f then
+      some ⟨.exchangeConjugation64, .replaceLast (.exchange (swapRegister a b c) (swapRegister a b d)),
+        fun s => by
+          simpa only [run, List.foldl_cons, List.foldl_nil, TripleOutput.code, sameExchange_step same]
+            using fuseExchangeConjugation64 a b c d s⟩
     else none
   | _, _, _ => none
 

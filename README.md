@@ -41,12 +41,17 @@ make check
 | 合并取反前后的不同位移 | `leaq a(r), r; notq r; leaq b(r), r` → `notq r; leaq delta(r), r`，其中 `a ≠ b` 且 `delta = b-a` 必须在 `int32` 范围内 | `fuseLeaAroundNot64` | 基于二补数恒等式推导 · x86-64（`notq` / `leaq`）窥孔规则整理 |
 | 省略未使用的栈空间 | 删除同一段直线代码两端互相抵消的 `leaq -n(%rsp), %rsp` 和 `leaq n(%rsp), %rsp`，中间指令都必须与栈指针无关 | `dropEmptyStackFrame64` | 无栈依赖时，成对的栈指针调整抵消，[GCC 栈调整分析](https://github.com/gcc-mirror/gcc/blob/releases/gcc-3.0/gcc/regmove.c#L2244-L2261)，[Zilles 的栈指针优化](https://zilles.cs.illinois.edu/papers/zilles-phdthesis.pdf#page=50) |
 | 去除私有临时槽读写 | `pushq src; popq dst` → `movq src, dst`，要求 `pushq` 行有 `# asmr-opt: private-stack` 注释 | `dropPrivateStackPushPop64` | 私有临时槽的写入值可直接传给目的寄存器，[Tanenbaum 等的搬运示例](https://research.vu.nl/en/publications/the-design-of-very-fast-portable-compilers/)，[UMass 的窥孔优化示例](https://people.cs.umass.edu/~verts/cmpsci201/spr_2004/Lecture_34_2004-05-03_Compiler_Issues.pdf#page=2) |
+| 自交换 | 删除 `xchgq r, r` | `dropSelfExchange64` | 寄存器与自身交换保持原值 |
+| 两次交换 | 同一对寄存器交换两次，删除两条指令，操作数顺序可不同 | `dropDoubleExchange64` | 交换的对合性质 |
+| 复制后交换 | `movq a, b; xchgq a, b` → `movq a, b` | `dropExchangeAfterCopy64` | 等值寄存器交换保持原值 |
+| 交换后复制 | `xchgq a, b; movq a, b` → `movq b, a` | `fuseExchangeThenCopy64` | 两个寄存器最终均为 `b` 的初始值 |
+| 合并三次交换 | `xchgq a, b; xchgq c, d; xchgq a, b` → `xchgq c', d'`，其中 `c'` 和 `d'` 是将 `c`、`d` 中的寄存器名按 `a ↔ b` 对调后的结果 | `fuseExchangeConjugation64` | 置换的共轭恒等式 |
 
 `notq` / `leaq` 规则在 64 位模 $2^{64}$ 算术下使用 $\sim(\sim x+k)=x-k$ 和 $\sim(x+a)+b=\sim x+(b-a)$。生成新的 `leaq` 时，先在整数上计算 `-k` 或 `b-a`，结果必须在 `[-2147483648, 2147483647]` 内。位移超出范围时保留原序列。比如 `k = INT32_MIN` 时，`-k` 无法编码；两条等位移的 `leaq` 仍能直接抵消，因为替换只保留 `notq`。
 
 [指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。普通规则对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。私有临时槽规则证明寄存器、RFLAGS 以及临时槽之外的每一个内存字节相等。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
 
-文本扫描匹配显式通用寄存器。参与改写的栈指针操作限于 `leaq disp(%rsp), %rsp` 调整，`pushq` 和 `popq` 的操作数必须是其他通用寄存器。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
+文本扫描匹配显式通用寄存器。`xchgq` 规则限定为两个 64 位寄存器，带内存操作数的交换具有隐式锁语义，并形成改写边界。[Intel XCHG 指令语义](https://intel.github.io/SDM/instruction/XCHG.html)。参与改写的栈指针操作限于 `leaq disp(%rsp), %rsp` 调整，`pushq` 和 `popq` 的操作数必须是其他通用寄存器。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
 
 证明覆盖局部指令序列结束时的机器状态。源码解析、GNU as 和对应的 x86-64 指令语义属于验证边界。改写会移动代码地址，适用于通过标签引用代码的程序。固定布局、读取或修改自身代码、依赖指令间单步事件和执行时间的程序超出这个模型。
 
@@ -69,7 +74,7 @@ GCC 的栈调整合并 pass 明确跳过先分配再释放的情况。Zilles 的
 
 ## 验证
 
-`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。基础测试删掉 8 条指令，`.text` 从 73 字节降到 50 字节。高阶测试删掉 5 条指令，`.text` 从 95 字节降到 79 字节，并检查了有符号 32 位位移的上下界以及改写前后的进位标志。 混合指令测试删掉 9 条指令，`.text` 从 148 字节降到 112 字节，并验证了位移取负或求差超出编码范围时的行为。
+`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。基础测试删掉 8 条指令，`.text` 从 73 字节降到 50 字节。高阶测试删掉 5 条指令，`.text` 从 95 字节降到 79 字节，并检查了有符号 32 位位移的上下界以及改写前后的进位标志。 混合指令测试删掉 9 条指令，`.text` 从 148 字节降到 112 字节，并验证了位移取负或求差超出编码范围时的行为。 寄存器交换测试删掉 7 条指令，`.text` 从 94 字节降到 78 字节，并检查进位标志、反向操作数顺序和内存操作数边界。
 
 `make benchmark` 使用 Hyperfine 对比同一个 8000 万次迭代的循环。它每次迭代移除两条 `notq` 和两条 `bswapq`。在 i9-12900HX 上，15 次测量均值从 106.9 ms 降至 20.4 ms。该结果针对这个循环，实际程序的收益取决于 CPU 和指令上下文。
 

@@ -30,6 +30,9 @@ private def parseDisp (raw : String) : Option Disp32 := do
 
 private def parseInstr (op operands : String) : Option Instr := do
   match op.toLower with
+  | "xchgq" =>
+    let [a, b] := operands.splitOn "," | none
+    return .exchange (← parseReg .w64 a) (← parseReg .w64 b)
   | "movq" | "movl" =>
     let width := if op.toLower == "movq" then Width.w64 else Width.w32
     let [src, dst] := operands.splitOn "," | none
@@ -59,6 +62,7 @@ private def formatInstr : Instr → String
   | .mov .w32 src dst => s!"movl {formatReg .w32 src}, {formatReg .w32 dst}"
   | .complement reg => s!"notq {formatReg .w64 reg}"
   | .bswap reg => s!"bswapq {formatReg .w64 reg}"
+  | .exchange a b => s!"xchgq {formatReg .w64 a}, {formatReg .w64 b}"
   | .lea base dst disp =>
     let offset := if disp.val == 0 then "" else toString disp.val
     s!"leaq {offset}({formatReg .w64 base}), {formatReg .w64 dst}"

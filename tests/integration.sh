@@ -21,11 +21,12 @@ check_binaries() {
 }
 
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 18
+test "$(wc -l < "$tmp/rules")" -eq 23
 "$cli" scan tests/fixture.s > "$tmp/findings"
 "$cli" scan tests/advanced.s >> "$tmp/findings"
 "$cli" scan tests/mixed-operations.s >> "$tmp/findings"
 "$cli" scan tests/stack.s >> "$tmp/findings"
+"$cli" scan tests/exchange.s >> "$tmp/findings"
 while IFS= read -r theorem; do
     grep -q "${theorem#AsmrOpt.}" "$tmp/findings"
 done < "$tmp/rules"
@@ -245,3 +246,35 @@ cat > "$tmp/nested-stack.expected" <<'ASM'
 ASM
 "$cli" rewrite "$tmp/nested-stack.s" > "$tmp/nested-stack.out"
 cmp "$tmp/nested-stack.expected" "$tmp/nested-stack.out"
+
+"$cli" rewrite tests/exchange.s > "$tmp/exchange.s"
+"$cli" rewrite "$tmp/exchange.s" > "$tmp/exchange.second"
+cmp "$tmp/exchange.s" "$tmp/exchange.second"
+grep -qx '    movq %r8, %r9' "$tmp/exchange.s"
+grep -qx '    movq %r9, %rax' "$tmp/exchange.s"
+test "$(grep -c 'xchgq' "$tmp/exchange.s")" -eq 1
+grep -qx '    xchgq %r8, %r10' "$tmp/exchange.s"
+check_binaries Exchange tests/exchange.s "$tmp/exchange.s" 16
+
+cat > "$tmp/exchange-boundaries.s" <<'ASM'
+.text
+    xchgq %rax, (%rdi)
+    xchgq %rax, (%rdi)
+    nop
+    movl %eax, %ebx
+    xchgq %rax, %rbx
+    nop
+    xchgq %rax, %rbx
+    movl %eax, %ebx
+    nop
+    xchgq %rsp, %rax
+    xchgq %rsp, %rax
+    nop
+    xchgl %ebx, %ebx
+    xchgq %rax, %rbx
+.Lentry:
+    xchgq %rbx, %rax
+    ret
+ASM
+"$cli" rewrite "$tmp/exchange-boundaries.s" > "$tmp/exchange-boundaries.out"
+cmp "$tmp/exchange-boundaries.s" "$tmp/exchange-boundaries.out"
