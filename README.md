@@ -34,6 +34,18 @@ lake env lean -DwarningAsError=true build/Proofs.lean
 
 `tests/discover.s` 里的两个窗口均由搜索求解。其中一处把保存临时寄存器的三次复制缩成一次复制和一次交换，另一处把「复制、取反、重新复制」缩成一次复制。集成测试重新检验证明，并检查混淆 32 位零扩展和 64 位复制的错误证明会被拒绝。
 
+### GPU 批量筛选
+
+CUDA 后端在 NVIDIA GPU 上用 8 组输入并行运行候选，每批最多处理 256 个窗口。它把样本结果一致的候选交给 Lean 符号执行器，只有全状态等价检查通过才会输出证明。GPU 和 CPU 模式共用候选池，证明文件可用同一个 Lean 命令复查。
+
+```sh
+make gpu NVCC=/opt/cuda/bin/nvcc
+build/asmr-opt discover .. --fragments --gpu > build/GpuProofs.lean 2> build/gpu-scan.log
+lake env lean -DwarningAsError=true build/GpuProofs.lean
+```
+
+`make gpu` 默认生成 Ada GPU（`sm_89`）可运行的后端。其他架构可通过 `CUDA_ARCH` 指定设备对应的目标。CUDA 设备名、窗口数和候选数写到标准错误。 `make check-gpu` 对比同一批测试源码的 CPU 和 GPU 证明输出，并重新运行 Lean 检查。
+
 ## 规则
 
 源和目标均用 AT&T 的源操作数在前顺序。定理和可执行匹配器位于 [Rules.lean](AsmrOpt/Rules.lean) 和 [Stack.lean](AsmrOpt/Stack.lean)。规则表列出每条替换的推导依据和相关参考资料。

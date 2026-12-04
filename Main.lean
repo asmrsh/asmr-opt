@@ -1,4 +1,4 @@
-import AsmrOpt.Discovery
+import AsmrOpt.Gpu
 
 open AsmrOpt
 open System (FilePath)
@@ -7,7 +7,7 @@ private def help : String :=
   "asmr-opt rules          List Lean theorem names\n" ++
   "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
   "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n" ++
-  "asmr-opt discover PATH [--fragments]   Search windows and print Lean certificates\n"
+  "asmr-opt discover PATH [--fragments] [--gpu]   Search windows and print Lean certificates\n"
 
 private def readSource (file : FilePath) : IO String := do
   let bytes ← IO.FS.readBinFile file
@@ -70,11 +70,12 @@ private partial def scanDir (dir : FilePath) (extensions : List String)
     | _ => pure ()
   return (scanned, skipped, removed)
 
-private def discoverFile (fragments : Bool) (next : IO.Ref Nat) (file : FilePath) : IO Nat := do
+private def discoverFile (fragments : Bool) (next : IO.Ref Nat)
+    (scan : Array SourceLine → IO (Array Discovery.Finding)) (file : FilePath) : IO Nat := do
   let source ← readSource file
   let lines ← IO.ofExcept (if fragments then parseFragments source else parseSource source)
   unless fragments do assemble source
-  let findings := Discovery.scan lines
+  let findings ← scan lines
   if !findings.isEmpty then
     let replacements := findings.toList.flatMap (fun hit => hit.rewrite.after)
     assemble (".text\n" ++ String.join (replacements.map fun i => formatInstr i ++ "\n"))
@@ -85,10 +86,11 @@ private def discoverFile (fragments : Bool) (next : IO.Ref Nat) (file : FilePath
     IO.eprintln s!"{file}:{hit.first}-{hit.last}  {hit.before.length} → {hit.rewrite.after.length} instruction(s)"
   return findings.size
 
-private def discoverPath (path : String) (fragments : Bool) : IO UInt32 := do
+private def discoverPath (path : String) (fragments : Bool)
+    (scan : Array SourceLine → IO (Array Discovery.Finding)) : IO UInt32 := do
   let next ← IO.mkRef 1
   let file := FilePath.mk path
-  let discover := discoverFile fragments next
+  let discover := discoverFile fragments next scan
   let kind := (← file.symlinkMetadata).type
   unless kind == .dir || kind == .file do
     throw <| IO.userError "expected a regular file or directory"
@@ -123,8 +125,16 @@ def main (args : List String) : IO UInt32 := do
         let removed ← scanFile file
         IO.eprintln s!"{removed} removable instruction(s)"
       | _ => throw <| IO.userError "expected a regular file or directory"
-    | ["discover", path] => return ← discoverPath path false
-    | ["discover", path, "--fragments"] => return ← discoverPath path true
+    | "discover" :: path :: flags =>
+      let cpu := fun lines => pure (Discovery.scan lines)
+      let gpu := fun fragments => Gpu.withFilter
+        (fun filter => discoverPath path fragments (fun lines => Discovery.scanBatched lines filter))
+      match flags with
+      | [] => return ← discoverPath path false cpu
+      | ["--fragments"] => return ← discoverPath path true cpu
+      | ["--gpu"] => return ← gpu false
+      | ["--fragments", "--gpu"] | ["--gpu", "--fragments"] => return ← gpu true
+      | _ => throw <| IO.userError "expected discover PATH [--fragments] [--gpu]"
     | ["rewrite", path] =>
       let file := FilePath.mk path
       unless (← file.symlinkMetadata).type == .file do
