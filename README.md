@@ -19,21 +19,21 @@ make check
 
 ## 规则
 
-源和目标均用 AT&T 的源操作数在前顺序。以下定理和可执行匹配器位于 [AsmrOpt/Rules.lean](AsmrOpt/Rules.lean)。
+源和目标均用 AT&T 的源操作数在前顺序。以下定理和可执行匹配器位于 [AsmrOpt/Rules.lean](AsmrOpt/Rules.lean)。来源列区分公开汇编先例、已有等价原理和本项目推导。公开首发仍待核实的规则标为「本项目推导 · 首发未核实」。
 
-| 规则 | 变换 | Lean 定理 |
-| --- | --- | --- |
-| 64 位自复制 | 删除 `movq r, r` | `dropSelfMov64` |
-| 重复复制 | 保留两条相同 `movq` 或 `movl` 中的第一条 | `dropDuplicateMov` |
-| 覆盖前一次复制 | 连续写同一目的寄存器，且后一次的源独立于该目的寄存器时，保留后一次 | `dropOverwrittenMov` |
-| 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` |
-| 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` |
-| 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` |
-| 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` |
-| 合并地址计算 | `leaq a(base), dst; leaq b(dst), dst` 合为 `leaq sum(base), dst`，其中 `sum = a+b` 在有符号 32 位范围内 | `fuseLea64` |
-| 合并复制和地址计算 | `movq src, dst; leaq a(dst), dst` 合为 `leaq a(src), dst` | `fuseMovLea64` |
-| 在目的寄存器取反 | `notq src; movq src, dst; notq src` 改为 `movq src, dst; notq dst`，且 `src ≠ dst` | `moveNotToDestination64` |
-| 在目的寄存器反转字节 | `bswapq src; movq src, dst; bswapq src` 改为 `movq src, dst; bswapq dst`，且 `src ≠ dst` | `moveBswapToDestination64` |
+| 规则 | 变换 | Lean 定理 | 发现来源 |
+| --- | --- | --- | --- |
+| 64 位自复制 | 删除 `movq r, r` | `dropSelfMov64` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 重复复制 | 保留两条相同 `movq` 或 `movl` 中的第一条 | `dropDuplicateMov` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 覆盖前一次复制 | 连续写同一目的寄存器，且后一次的源独立于该目的寄存器时，保留后一次 | `dropOverwrittenMov` | [已有死复制消除](https://www.llvm.org/doxygen/MachineCopyPropagation_8cpp_source.html#l01018) |
+| 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` | [已有双重取反恒等式](https://lean-lang.org/doc/api/Init/Data/BitVec/Lemmas.html#BitVec.not_not) |
+| 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` | [已有 LLVM IR 先例](https://llvm.org/doxygen/InstructionSimplify_8cpp_source.html#l06777) |
+| 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` | [已有等价空操作](https://kib.kiev.ua/x86docs/AMD/Optimization/22007J-Athlon_code_optimization_guide.pdf#page=81) |
+| 合并地址计算 | `leaq a(base), dst; leaq b(dst), dst` 合为 `leaq sum(base), dst`，其中 `sum = a+b` 在有符号 32 位范围内 | `fuseLea64` | 本项目推导 · 首发未核实 |
+| 合并复制和地址计算 | `movq src, dst; leaq a(dst), dst` 合为 `leaq a(src), dst` | `fuseMovLea64` | 本项目推导 · 首发未核实 |
+| 在目的寄存器取反 | `notq src; movq src, dst; notq src` 改为 `movq src, dst; notq dst`，且 `src ≠ dst` | `moveNotToDestination64` | 本项目推导 · 首发未核实 |
+| 在目的寄存器反转字节 | `bswapq src; movq src, dst; bswapq src` 改为 `movq src, dst; bswapq dst`，且 `src ≠ dst` | `moveBswapToDestination64` | 本项目推导 · 首发未核实 |
 
 [指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。每个定理对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
 
