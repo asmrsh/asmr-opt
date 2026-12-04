@@ -1,0 +1,12 @@
+name = "asmr-opt"
+version = "0.1.0"
+defaultTargets = ["AsmrOpt", "asmr-opt-core"]
+
+[[lean_lib]]
+name = "AsmrOpt"
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_exe]]
+name = "asmr-opt-core"
+root = "Main"
+moreLeanArgs = ["-DwarningAsError=true"]

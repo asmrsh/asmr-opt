@@ -1,0 +1,79 @@
+import Std.Tactic.BVDecide
+
+namespace AsmrOpt
+
+inductive Reg where
+  | rax | rcx | rdx | rbx | rsp | rbp | rsi | rdi
+  | r8 | r9 | r10 | r11 | r12 | r13 | r14 | r15
+  deriving DecidableEq, Repr
+
+inductive Width where
+  | w32 | w64
+  deriving DecidableEq, Repr
+
+inductive Instr where
+  | mov (width : Width) (src dst : Reg)
+  | complement (dst : Reg)
+  | bswap (dst : Reg)
+  deriving DecidableEq, Repr
+
+structure State where
+  gpr : Reg → BitVec 64
+  rflags : BitVec 64
+  memory : BitVec 64 → BitVec 8
+
+def write (s : State) (dst : Reg) (value : BitVec 64) : State :=
+  { s with gpr := fun r => if r = dst then value else s.gpr r }
+
+@[simp] theorem read_write_same (s : State) (r : Reg) (v : BitVec 64) :
+    (write s r v).gpr r = v := by simp [write]
+
+@[simp] theorem read_write_other (s : State) (a b : Reg) (v : BitVec 64) (h : a ≠ b) :
+    (write s b v).gpr a = s.gpr a := by simp [write, h]
+
+@[simp] theorem write_self (s : State) (r : Reg) :
+    write s r (s.gpr r) = s := by
+  cases s
+  simp only [write, State.mk.injEq, and_true]
+  funext q
+  split
+  · rename_i h
+    rw [h]
+  · rfl
+
+@[simp] theorem write_overwrite (s : State) (r : Reg) (a b : BitVec 64) :
+    write (write s r a) r b = write s r b := by
+  simp only [write, State.mk.injEq, and_true]
+  funext q
+  split <;> simp_all
+
+def moveValue (width : Width) (x : BitVec 64) : BitVec 64 :=
+  match width with
+  | .w32 => x &&& 0xffffffff
+  | .w64 => x
+
+theorem moveValue_idempotent (width : Width) (x : BitVec 64) :
+    moveValue width (moveValue width x) = moveValue width x := by
+  cases width <;> simp [moveValue, BitVec.and_assoc]
+
+def reverseBytes (x : BitVec 64) : BitVec 64 :=
+  x.extractLsb' 0 8 ++ x.extractLsb' 8 8 ++ x.extractLsb' 16 8 ++ x.extractLsb' 24 8 ++
+    x.extractLsb' 32 8 ++ x.extractLsb' 40 8 ++ x.extractLsb' 48 8 ++ x.extractLsb' 56 8
+
+theorem reverseBytes_involutive (x : BitVec 64) : reverseBytes (reverseBytes x) = x := by
+  unfold reverseBytes
+  bv_decide
+
+def step (i : Instr) (s : State) : State :=
+  match i with
+  | .mov width src dst => write s dst (moveValue width (s.gpr src))
+  | .complement dst => write s dst (~~~s.gpr dst)
+  | .bswap dst => write s dst (reverseBytes (s.gpr dst))
+
+def run (code : List Instr) (s : State) : State :=
+  code.foldl (fun current i => step i current) s
+
+theorem run_append (a b : List Instr) (s : State) :
+    run (a ++ b) s = run b (run a s) := List.foldl_append
+
+end AsmrOpt

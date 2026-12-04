@@ -1,0 +1,10 @@
+[package]
+name = "asmr-opt"
+version = "0.1.0"
+description = "Lean-verified x86-64 assembly peephole rewrites"
+kind = "bin"
+arch = ["x86_64"]
+os = ["linux"]
+abi = "sysv"
+assembler = "gas"
+repository = "https://github.com/asmrsh/asmr-opt.git"

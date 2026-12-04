@@ -1,0 +1,102 @@
+import AsmrOpt.Source
+
+open AsmrOpt
+open System (FilePath)
+
+private def help : String :=
+  "asmr-opt rules          List Lean theorem names\n" ++
+  "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
+  "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n"
+
+private def readSource (file : FilePath) : IO String := do
+  let bytes ← IO.FS.readBinFile file
+  let some source := String.fromUTF8? bytes
+    | throw <| IO.userError "expected UTF-8 GAS source"
+  if source.contains (Char.ofNat 0) then
+    throw <| IO.userError "NUL bytes are unsupported"
+  return source
+
+private def load (file : FilePath) : IO (String × Result) := do
+  let source ← readSource file
+  let result ← IO.ofExcept (optimize source)
+  return (source, result)
+
+-- Run the reader concurrently so GNU as cannot block on a full stderr pipe.
+private def assemble (source : String) : IO Unit := do
+  let (input, child) ← (← IO.Process.spawn {
+    cmd := "as", args := #["--64", "--fatal-warnings", "-o", "/dev/null", "-"],
+    stdin := .piped, stdout := .null, stderr := .piped }).takeStdin
+  let errors ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
+  let writer ← IO.asTask (input.putStr source *> input.flush) Task.Priority.dedicated
+  let written ← IO.wait writer
+  let status ← child.wait
+  let errors ← IO.ofExcept (← IO.wait errors)
+  if status != 0 then
+    throw <| IO.userError (trim errors)
+  IO.ofExcept written
+
+private def scanFile (file : FilePath) : IO Nat := do
+  let (source, result) ← load file
+  assemble source
+  for match' in result.findings do
+    IO.println s!"{file}:{match'.first}-{match'.last}  {match'.rule.theoremName}  -{match'.removed.length} instruction(s)"
+  return result.removed
+
+private partial def scanDir (dir : FilePath) : IO (Nat × Nat × Nat) := do
+  let mut scanned := 0
+  let mut skipped := 0
+  let mut removed := 0
+  let entries := (← dir.readDir).qsort (fun a b => a.fileName < b.fileName)
+  for entry in entries do
+    if entry.fileName.startsWith "." || entry.fileName == "build" then
+      continue
+    match (← entry.path.symlinkMetadata).type with
+    | .dir =>
+      let (n, k, r) ← scanDir entry.path
+      scanned := scanned + n
+      skipped := skipped + k
+      removed := removed + r
+    | .file =>
+      if entry.path.extension == some "s" then
+        try
+          removed := removed + (← scanFile entry.path)
+          scanned := scanned + 1
+        catch err =>
+          IO.eprintln s!"{entry.path}: skipped: {err}"
+          skipped := skipped + 1
+    | _ => pure ()
+  return (scanned, skipped, removed)
+
+def main (args : List String) : IO UInt32 := do
+  try
+    match args with
+    | ["--help"] | ["-h"] | [] => IO.print help
+    | ["rules"] =>
+      for rule in Rule.all do
+        IO.println s!"AsmrOpt.{rule.theoremName}"
+    | ["scan", path] =>
+      let file := FilePath.mk path
+      match (← file.symlinkMetadata).type with
+      | .dir =>
+        let (scanned, skipped, removed) ← scanDir file
+        IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {removed} removable instruction(s)"
+        if scanned == 0 && skipped > 0 then return 2
+      | .file =>
+        let removed ← scanFile file
+        IO.eprintln s!"{removed} removable instruction(s)"
+      | _ => throw <| IO.userError "expected a regular file or directory"
+    | ["rewrite", path] =>
+      let file := FilePath.mk path
+      unless (← file.symlinkMetadata).type == .file do
+        throw <| IO.userError "expected a regular file"
+      let (source, result) ← load file
+      assemble source
+      if result.removed > 0 then assemble result.output
+      IO.print result.output
+    | _ =>
+      IO.eprint help
+      return 2
+    return 0
+  catch err =>
+    IO.eprintln s!"asmr-opt: {err}"
+    return 2
