@@ -20,10 +20,17 @@ _start:
     xchgq %r8, %r9
     xchgq %r9, %r10
     xchgq %r9, %r8
+    xchgq %r8, %r9
+    notq %r9
+    xchgq %r9, %r8
+    xchgq %r8, %r9
+    bswapq %r9
+    xchgq %r8, %r9
     jnc .Lbad
     cmpq $7, %rax
     jne .Lbad
-    cmpq $13, %r8
+    movabsq $0xf2ffffffffffffff, %r11
+    cmpq %r11, %r8
     jne .Lbad
     cmpq $7, %r9
     jne .Lbad

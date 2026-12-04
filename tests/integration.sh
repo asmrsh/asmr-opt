@@ -21,7 +21,7 @@ check_binaries() {
 }
 
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 23
+test "$(wc -l < "$tmp/rules")" -eq 25
 "$cli" scan tests/fixture.s > "$tmp/findings"
 "$cli" scan tests/advanced.s >> "$tmp/findings"
 "$cli" scan tests/mixed-operations.s >> "$tmp/findings"
@@ -254,7 +254,51 @@ grep -qx '    movq %r8, %r9' "$tmp/exchange.s"
 grep -qx '    movq %r9, %rax' "$tmp/exchange.s"
 test "$(grep -c 'xchgq' "$tmp/exchange.s")" -eq 1
 grep -qx '    xchgq %r8, %r10' "$tmp/exchange.s"
-check_binaries Exchange tests/exchange.s "$tmp/exchange.s" 16
+grep -qx '    notq %r8' "$tmp/exchange.s"
+grep -qx '    bswapq %r8' "$tmp/exchange.s"
+check_binaries Exchange tests/exchange.s "$tmp/exchange.s" 28
+
+"$cli" algorithm scan tests > "$tmp/algorithms"
+grep -q 'repeated-add.s:.*AsmrOpt.Algorithm.repeatedAddToMultiply' "$tmp/algorithms"
+grep -q 'AsmrOpt.Algorithm.multiplyToRepeatedAdd' "$tmp/algorithms"
+sed '/sysv-u64-mul/d' tests/repeated-add.s > "$tmp/unannotated.s"
+"$cli" algorithm scan "$tmp/unannotated.s" > "$tmp/unannotated.scan"
+grep -q 'rewrite requires # asmr-opt: sysv-u64-mul' "$tmp/unannotated.scan"
+"$cli" algorithm rewrite tests/repeated-add.s > "$tmp/multiply.s"
+grep -qx '    imulq %rsi, %rax' "$tmp/multiply.s"
+as --64 -o "$tmp/repeated-add.o" tests/repeated-add.s
+as --64 -o "$tmp/multiply.o" "$tmp/multiply.s"
+objcopy --redefine-sym asmr_repeat_add=asmr_multiply "$tmp/multiply.o"
+cat > "$tmp/algorithm.c" <<'EOF'
+#include <stdint.h>
+
+extern uint64_t asmr_repeat_add(uint64_t, uint64_t);
+extern uint64_t asmr_multiply(uint64_t, uint64_t);
+
+int main(void) {
+    const uint64_t values[] = {0, 1, UINT64_MAX, UINT64_C(1) << 63, UINT64_C(0x87654321abcdef01)};
+    const uint64_t counts[] = {0, 1, 2, 3, 129, 1024};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(*values); i++) {
+        for (unsigned j = 0; j < sizeof(counts) / sizeof(*counts); j++) {
+            uint64_t x = values[i], n = counts[j];
+            if (asmr_repeat_add(x, n) != x * n || asmr_multiply(x, n) != x * n) return 1;
+        }
+        if (asmr_multiply(values[i], UINT64_MAX) != values[i] * UINT64_MAX) return 1;
+    }
+    return 0;
+}
+EOF
+cc -o "$tmp/algorithm" "$tmp/algorithm.c" "$tmp/repeated-add.o" "$tmp/multiply.o"
+"$tmp/algorithm"
+
+for edit in '/sysv-u64-mul/d' 's/jnz 1b/jnz 2b/' 's/addq %rdi, %rax/addq %rsi, %rax/'; do
+    sed "$edit" tests/repeated-add.s > "$tmp/algorithm-near-match.s"
+    if "$cli" algorithm rewrite "$tmp/algorithm-near-match.s" > "$tmp/rejected" 2>/dev/null; then
+        printf 'Accepted a near match for algorithm replacement\n' >&2
+        exit 1
+    fi
+    test ! -s "$tmp/rejected"
+done
 
 cat > "$tmp/exchange-boundaries.s" <<'ASM'
 .text

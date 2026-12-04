@@ -1,4 +1,5 @@
 import AsmrOpt.Gpu
+import AsmrOpt.Algorithm
 
 open AsmrOpt
 open System (FilePath)
@@ -7,6 +8,8 @@ private def help : String :=
   "asmr-opt rules          List Lean theorem names\n" ++
   "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
   "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n" ++
+  "asmr-opt algorithm scan PATH      Scan standalone GAS functions for verified algorithm replacements\n" ++
+  "asmr-opt algorithm rewrite FILE   Validate and print an ABI-equivalent algorithm replacement\n" ++
   "asmr-opt discover PATH [--fragments] [--gpu] [--exhaustive] [--files-from]   Search windows and print Lean certificates\n"
 
 private def readSource (file : FilePath) : IO String := do
@@ -69,6 +72,20 @@ private partial def scanDir (dir : FilePath) (extensions : List String)
           skipped := skipped + 1
     | _ => pure ()
   return (scanned, skipped, removed)
+
+private def loadAlgorithm (source : String) : IO (Option Algorithm.Finding) := do
+  let some hit := Algorithm.find source | return none
+  discard (IO.ofExcept (parseSource source))
+  assemble source
+  assemble hit.output
+  return some hit
+
+private def scanAlgorithm (file : FilePath) : IO Nat := do
+  let some hit ← loadAlgorithm (← readSource file) | return 0
+  IO.println s!"{file}:{hit.first}-{hit.last}  {hit.symbol}  AsmrOpt.Algorithm.repeatedAddToMultiply"
+  IO.println "  reverse: AsmrOpt.Algorithm.multiplyToRepeatedAdd; dynamic instructions: 4 + 3*n → 3"
+  unless hit.declaresABI do IO.println "  rewrite requires # asmr-opt: sysv-u64-mul"
+  return 1
 
 private def discoverFile (fragments bidirectional : Bool) (next : IO.Ref Nat)
     (scan : Array SourceLine → IO (Array Discovery.Finding)) (file : FilePath) : IO Nat := do
@@ -138,6 +155,27 @@ def main (args : List String) : IO UInt32 := do
     | ["rules"] =>
       for rule in Rule.all do
         IO.println s!"AsmrOpt.{rule.theoremName}"
+    | ["algorithm", "scan", path] =>
+      let file := FilePath.mk path
+      match (← file.symlinkMetadata).type with
+      | .dir =>
+        let (scanned, skipped, hits) ← scanDir file ["s", "S"] scanAlgorithm
+        IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {hits} algorithm replacement(s)"
+        if scanned == 0 && skipped > 0 then return 2
+      | .file =>
+        let hits ← scanAlgorithm file
+        IO.eprintln s!"{hits} algorithm replacement(s)"
+      | _ => throw <| IO.userError "expected a regular file or directory"
+    | ["algorithm", "rewrite", path] =>
+      let file := FilePath.mk path
+      unless (← file.symlinkMetadata).type == .file do
+        throw <| IO.userError "expected a regular file"
+      let source ← readSource file
+      let some hit ← loadAlgorithm source
+        | throw <| IO.userError "no supported algorithm found"
+      unless hit.declaresABI do
+        throw <| IO.userError "rewrite requires # asmr-opt: sysv-u64-mul"
+      IO.print hit.output
     | ["scan", path] =>
       let file := FilePath.mk path
       match (← file.symlinkMetadata).type with

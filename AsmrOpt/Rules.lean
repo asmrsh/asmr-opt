@@ -126,6 +126,26 @@ theorem fuseExchangeConjugation64 (a b c d : Reg) (s : State) :
       run [.exchange (swapRegister a b c) (swapRegister a b d)] s := by
   simp [run, step, swapRegister_conjugate]
 
+private theorem exchangeAroundUnary (a b r : Reg) (f : BitVec 64 → BitVec 64) (s : State) :
+    step (.exchange a b) (write (step (.exchange a b) s) r
+      (f ((step (.exchange a b) s).gpr r))) =
+      write s (swapRegister a b r) (f (s.gpr (swapRegister a b r))) := by
+  simp only [step, write, State.mk.injEq, and_true]
+  funext q
+  have same : swapRegister a b q = r ↔ q = swapRegister a b r := by
+    constructor <;> intro h <;> simpa using congrArg (swapRegister a b) h
+  simp [same]
+
+theorem fuseExchangeAroundNot64 (a b r : Reg) (s : State) :
+    run [.exchange a b, .complement r, .exchange a b] s =
+      run [.complement (swapRegister a b r)] s := by
+  exact exchangeAroundUnary a b r (~~~ ·) s
+
+theorem fuseExchangeAroundBswap64 (a b r : Reg) (s : State) :
+    run [.exchange a b, .bswap r, .exchange a b] s =
+      run [.bswap (swapRegister a b r)] s := by
+  exact exchangeAroundUnary a b r reverseBytes s
+
 private def SameExchange (a b c d : Reg) : Prop :=
   (c = a ∧ d = b) ∨ (c = b ∧ d = a)
   deriving Decidable
@@ -144,6 +164,7 @@ inductive Rule where
   | notBswap64 | bswapNot64 | notLea64 | equalLeaNot64 | leaNot64
   | emptyStackFrame64 | privateStackPushPop64
   | selfExchange64 | doubleExchange64 | copyExchange64 | exchangeCopy64 | exchangeConjugation64
+  | exchangeNot64 | exchangeBswap64
 
 def Rule.theoremName : Rule → String
   | .selfMov64 => "dropSelfMov64"
@@ -169,13 +190,16 @@ def Rule.theoremName : Rule → String
   | .copyExchange64 => "dropExchangeAfterCopy64"
   | .exchangeCopy64 => "fuseExchangeThenCopy64"
   | .exchangeConjugation64 => "fuseExchangeConjugation64"
+  | .exchangeNot64 => "fuseExchangeAroundNot64"
+  | .exchangeBswap64 => "fuseExchangeAroundBswap64"
 
 def Rule.all : List Rule :=
   [.selfMov64, .duplicateMov, .overwrittenMov, .copyBack64, .doubleNot64, .doubleBswap64,
    .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64,
    .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64,
    .emptyStackFrame64, .privateStackPushPop64,
-   .selfExchange64, .doubleExchange64, .copyExchange64, .exchangeCopy64, .exchangeConjugation64]
+   .selfExchange64, .doubleExchange64, .copyExchange64, .exchangeCopy64, .exchangeConjugation64,
+   .exchangeNot64, .exchangeBswap64]
 
 inductive Retain where
   | neither | first | second | replaceSecond (instruction : Instr)
@@ -367,6 +391,18 @@ def triple (first middle last : Instr) : Option (TripleRewrite first middle last
         fun s => by
           simpa only [run, List.foldl_cons, List.foldl_nil, TripleOutput.code, sameExchange_step same]
             using fuseExchangeConjugation64 a b c d s⟩
+    else none
+  | .exchange a b, .complement r, .exchange c d =>
+    if same : SameExchange a b c d then
+      some ⟨.exchangeNot64, .replaceLast (.complement (swapRegister a b r)), fun s => by
+        simpa only [run, List.foldl_cons, List.foldl_nil, TripleOutput.code, sameExchange_step same]
+          using fuseExchangeAroundNot64 a b r s⟩
+    else none
+  | .exchange a b, .bswap r, .exchange c d =>
+    if same : SameExchange a b c d then
+      some ⟨.exchangeBswap64, .replaceLast (.bswap (swapRegister a b r)), fun s => by
+        simpa only [run, List.foldl_cons, List.foldl_nil, TripleOutput.code, sameExchange_step same]
+          using fuseExchangeAroundBswap64 a b r s⟩
     else none
   | _, _, _ => none
 

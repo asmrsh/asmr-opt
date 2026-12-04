@@ -91,6 +91,8 @@ lake env lean -DwarningAsError=true build/CorpusProofs.lean
 | 复制后交换 | `movq a, b; xchgq a, b` → `movq a, b` | `dropExchangeAfterCopy64` | 等值寄存器交换保持原值 |
 | 交换后复制 | `xchgq a, b; movq a, b` → `movq b, a` | `fuseExchangeThenCopy64` | 两个寄存器最终均为 `b` 的初始值 |
 | 合并三次交换 | `xchgq a, b; xchgq c, d; xchgq a, b` → `xchgq c', d'`，其中 `c'` 和 `d'` 是将 `c`、`d` 中的寄存器名按 `a ↔ b` 对调后的结果 | `fuseExchangeConjugation64` | 置换的共轭恒等式 |
+| 交换之间的取反 | `xchgq a, b; notq r; xchgq a, b` → `notq r'`，其中 `r'` 是交换前与 `r` 对应的寄存器 | `fuseExchangeAroundNot64` | 置换共轭将一元操作移到原寄存器 |
+| 交换之间的字节反转 | `xchgq a, b; bswapq r; xchgq a, b` → `bswapq r'`，其中 `r'` 是交换前与 `r` 对应的寄存器 | `fuseExchangeAroundBswap64` | 同一置换共轭恒等式 |
 
 `notq` / `leaq` 规则在 64 位模 $2^{64}$ 算术下使用 $\sim(\sim x+k)=x-k$ 和 $\sim(x+a)+b=\sim x+(b-a)$。生成新的 `leaq` 时，先在整数上计算 `-k` 或 `b-a`，结果必须在 `[-2147483648, 2147483647]` 内。位移超出范围时保留原序列。比如 `k = INT32_MIN` 时，`-k` 无法编码；两条等位移的 `leaq` 仍能直接抵消，因为替换只保留 `notq`。
 
@@ -99,6 +101,17 @@ lake env lean -DwarningAsError=true build/CorpusProofs.lean
 文本扫描匹配显式通用寄存器。`xchgq` 规则限定为两个 64 位寄存器，带内存操作数的交换具有隐式锁语义，并形成改写边界。[Intel XCHG 指令语义](https://intel.github.io/SDM/instruction/XCHG.html)。参与改写的栈指针操作限于 `leaq disp(%rsp), %rsp` 调整，`pushq` 和 `popq` 的操作数必须是其他通用寄存器。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
 
 证明覆盖局部指令序列结束时的机器状态。源码解析、GNU as 和对应的 x86-64 指令语义属于验证边界。改写会移动代码地址，适用于通过标签引用代码的程序。固定布局、读取或修改自身代码、依赖指令间单步事件和执行时间的程序超出这个模型。
+
+## 整函数算法替换
+
+```sh
+build/asmr-opt algorithm scan tests/repeated-add.s
+build/asmr-opt algorithm rewrite tests/repeated-add.s > build/multiply.s
+```
+
+首条规则把循环累加 `n` 次的无符号 64 位乘法换成 `movq`、`imulq`、`ret`。Lean 对任意两个 64 位输入证明循环终止及返回值双向等价，包括低 64 位回绕。原函数执行 `4 + 3n` 条指令，改写后固定执行 3 条，均计入 `ret`。证明见 [Algorithm.lean](AsmrOpt/Algorithm.lean)。
+
+扫描器识别 [示例](tests/repeated-add.s) 中的独立单函数 GAS 文件、固定指令和内部数字标签。可以扫描目录，实际改写要求文件声明 `# asmr-opt: sysv-u64-mul`。按该调用约定，`%rdi` 和 `%rsi` 是输入，`%rax` 返回低 64 位，`%rsi` 和算术标志可被覆盖。其他通用寄存器和数据内存保持一致。CLI 汇编校验两版源码。Lean 检查受支持指令与控制流的模型以及调用结果，GNU as 和真实机器的指令语义属于验证边界。
 
 ## 栈空间
 
