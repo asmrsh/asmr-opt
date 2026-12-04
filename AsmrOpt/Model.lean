@@ -21,6 +21,9 @@ inductive Instr where
   | complement (dst : Reg)
   | bswap (dst : Reg)
   | lea (base dst : Reg) (disp : Disp32)
+  | stackAdjust (disp : Disp32)
+  | push (src : Reg)
+  | pop (dst : Reg)
   deriving DecidableEq, Repr
 
 structure State where
@@ -106,12 +109,34 @@ theorem add_complement_add (x a b : BitVec 64) :
   rw [complement_add, BitVec.sub_eq_add_neg, BitVec.add_assoc, BitVec.add_comm (-a) b,
     ← BitVec.sub_eq_add_neg]
 
+def store64 (memory : BitVec 64 → BitVec 8) (base value : BitVec 64) : BitVec 64 → BitVec 8 :=
+  fun address =>
+    let index := (address - base).toNat
+    if index < 8 then value.extractLsb' (index * 8) 8 else memory address
+
+def load64 (memory : BitVec 64 → BitVec 8) (base : BitVec 64) : BitVec 64 :=
+  memory (base + 7) ++ memory (base + 6) ++ memory (base + 5) ++ memory (base + 4) ++
+    memory (base + 3) ++ memory (base + 2) ++ memory (base + 1) ++ memory base
+
+theorem load64_store64 (memory : BitVec 64 → BitVec 8) (base value : BitVec 64) :
+    load64 (store64 memory base value) base = value := by
+  unfold load64 store64
+  simp only [BitVec.add_comm base, BitVec.add_sub_cancel, BitVec.sub_self]
+  bv_decide
+
 def step (i : Instr) (s : State) : State :=
   match i with
   | .mov width src dst => write s dst (moveValue width (s.gpr src))
   | .complement dst => write s dst (~~~s.gpr dst)
   | .bswap dst => write s dst (reverseBytes (s.gpr dst))
   | .lea base dst disp => write s dst (s.gpr base + BitVec.ofInt 64 disp.val)
+  | .stackAdjust disp => write s .rsp (s.gpr .rsp + BitVec.ofInt 64 disp.val)
+  | .push src =>
+    let base := s.gpr .rsp - 8
+    { write s .rsp base with memory := store64 s.memory base (s.gpr src) }
+  | .pop dst =>
+    let base := s.gpr .rsp
+    write (write s .rsp (base + 8)) dst (load64 s.memory base)
 
 def run (code : List Instr) (s : State) : State :=
   code.foldl (fun current i => step i current) s

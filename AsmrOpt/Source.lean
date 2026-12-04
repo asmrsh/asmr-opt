@@ -1,4 +1,4 @@
-import AsmrOpt.Rules
+import AsmrOpt.Stack
 
 namespace AsmrOpt
 
@@ -38,8 +38,13 @@ private def parseInstr (op operands : String) : Option Instr := do
     let [address, dst] := operands.splitOn "," | none
     let [offset, base] := (trim address).splitOn "(" | none
     unless base.endsWith ")" do none
-    return .lea (← parseReg .w64 (base.dropEnd 1).toString) (← parseReg .w64 dst)
-      (← parseDisp offset)
+    let base := (base.dropEnd 1).toString
+    let disp ← parseDisp offset
+    if (trim base).toLower == "%rsp" && (trim dst).toLower == "%rsp" then
+      return .stackAdjust disp
+    return .lea (← parseReg .w64 base) (← parseReg .w64 dst) disp
+  | "pushq" => return .push (← parseReg .w64 operands)
+  | "popq" => return .pop (← parseReg .w64 operands)
   | "notq" => return .complement (← parseReg .w64 operands)
   | "bswapq" => return .bswap (← parseReg .w64 operands)
   | _ => none
@@ -57,6 +62,9 @@ private def formatInstr : Instr → String
   | .lea base dst disp =>
     let offset := if disp.val == 0 then "" else toString disp.val
     s!"leaq {offset}({formatReg .w64 base}), {formatReg .w64 dst}"
+  | .stackAdjust disp => s!"leaq {disp.val}(%rsp), %rsp"
+  | .push reg => s!"pushq {formatReg .w64 reg}"
+  | .pop reg => s!"popq {formatReg .w64 reg}"
 
 private def symbolStart (c : Char) : Bool := c.isAlpha || c == '_'
 
@@ -103,6 +111,7 @@ structure SourceLine where
   instruction : Option Instr := none
   comment : String := ""
   transparent : Bool := false
+  privateStack : Bool := false
   deriving Inhabited
 
 private def parseLine (raw : String) : Except String SourceLine := do
@@ -130,7 +139,10 @@ private def parseLine (raw : String) : Except String SourceLine := do
     let cr := if raw.endsWith "\r" then "\r" else ""
     let comment := if suffix.isEmpty then cr
       else (raw.takeWhile Char.isWhitespace).toString ++ suffix
-    return { original := raw, instruction := some instr, comment }
+    let privateStack := match instr with
+      | .push _ => trim suffix == "# asmr-opt: private-stack"
+      | _ => false
+    return { original := raw, instruction := some instr, comment, privateStack }
   if opaqueInstruction op operands then
     return untouched
   else
@@ -141,16 +153,24 @@ structure Finding where
   first : Nat
   last : Nat
   removed : List Nat
+  stackBytes : Nat := 0
 
 private structure Search where
   pending : List (Nat × Instr) := []
   findings : Array Finding := #[]
   deleted : Std.HashSet Nat := {}
   replacements : Std.HashMap Nat Instr := {}
+  privatePushes : Std.HashSet Nat := {}
 
 private def Search.record (search : Search) (change : Finding) : Search :=
   { search with findings := search.findings.push change,
                 deleted := change.removed.foldl (·.insert ·) search.deleted }
+
+private def locateFrame (inside : List (Nat × Instr)) :
+    List (Nat × Instr) → Option (Nat × Disp32 × List (Nat × Instr) × List (Nat × Instr))
+  | [] => none
+  | (index, .stackAdjust enter) :: prior => some (index, enter, inside, prior)
+  | entry :: prior => locateFrame (entry :: inside) prior
 
 private def visit (current : Nat) (instr : Instr) (initial : Search) : Search := Id.run do
   -- Replay changed instructions so a new match can consume the rewritten suffix.
@@ -159,12 +179,30 @@ private def visit (current : Nat) (instr : Instr) (initial : Search) : Search :=
   let mut search := initial
   while let (current, instr) :: rest := queue do
     queue := rest
+    if let .stackAdjust leave := instr then
+      if leave.val > 0 then
+        if let some (earlier, enter, inside, prior) := locateFrame [] search.pending then
+          if (stackFrame enter leave (inside.map Prod.snd)).isSome then
+            let found := ⟨.emptyStackFrame64, earlier + 1, current + 1, [earlier, current],
+                          leave.val.toNat⟩
+            search := { search.record found with pending := prior }
+            queue := inside ++ queue
+            continue
+    if let (earlier, prev) :: prior := search.pending then
+      if search.privatePushes.contains earlier then
+        if let some rewrite := privatePushPop prev instr then
+          let found := ⟨.privateStackPushPop64, earlier + 1, current + 1, [earlier], 8⟩
+          search := { search.record found with
+                      pending := prior
+                      replacements := search.replacements.insert current rewrite.replacement }
+          queue := (current, rewrite.replacement) :: queue
+          continue
     if let some rewrite := single instr then
-      search := search.record ⟨rewrite.rule, current + 1, current + 1, [current]⟩
+      search := search.record ⟨rewrite.rule, current + 1, current + 1, [current], 0⟩
       continue
     if let (middle, mid) :: (earlier, prev) :: prior := search.pending then
       if let some rewrite := triple prev mid instr then
-        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed⟩
+        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed, 0⟩
         match rewrite.output with
         | .replaceLast replacement =>
           search := { search.record (found [earlier, middle]) with
@@ -179,7 +217,7 @@ private def visit (current : Nat) (instr : Instr) (initial : Search) : Search :=
         continue
     if let (earlier, prev) :: prior := search.pending then
       if let some rewrite := pair prev instr then
-        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed⟩
+        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed, 0⟩
         match rewrite.retain with
         | .neither =>
           search := { search.record (found [earlier, current]) with pending := prior }
@@ -217,6 +255,8 @@ def optimize (text : String) : Except String Result := do
     let line ← (parseLine raw).mapError fun err => s!"{index + 1}: {err}"
     lines := lines.push line
     if let some instr := line.instruction then
+      if line.privateStack then
+        search := { search with privatePushes := search.privatePushes.insert index }
       search := visit index instr search
     else if !line.transparent then
       search := { search with pending := [] }

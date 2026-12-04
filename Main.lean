@@ -39,7 +39,8 @@ private def scanFile (file : FilePath) : IO Nat := do
   let (source, result) ← load file
   assemble source
   for match' in result.findings do
-    IO.println s!"{file}:{match'.first}-{match'.last}  {match'.rule.theoremName}  -{match'.removed.length} instruction(s)"
+    let stack := if match'.stackBytes == 0 then "" else s!"  -{match'.stackBytes} B stack"
+    IO.println s!"{file}:{match'.first}-{match'.last}  {match'.rule.theoremName}  -{match'.removed.length} instruction(s){stack}"
   return result.removed
 
 private partial def scanDir (dir : FilePath) : IO (Nat × Nat × Nat) := do

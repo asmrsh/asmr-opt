@@ -21,10 +21,11 @@ check_binaries() {
 }
 
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 16
+test "$(wc -l < "$tmp/rules")" -eq 18
 "$cli" scan tests/fixture.s > "$tmp/findings"
 "$cli" scan tests/advanced.s >> "$tmp/findings"
 "$cli" scan tests/mixed-operations.s >> "$tmp/findings"
+"$cli" scan tests/stack.s >> "$tmp/findings"
 while IFS= read -r theorem; do
     grep -q "${theorem#AsmrOpt.}" "$tmp/findings"
 done < "$tmp/rules"
@@ -183,3 +184,64 @@ test "$(grep -c 'leaq -2147483648(%rax), %rax' "$tmp/mixed-bounds.out")" -eq 3
 test "$(grep -c 'leaq 2147483647(%rax), %rax' "$tmp/mixed-bounds.out")" -eq 1
 test "$(grep -c 'notq %rax' "$tmp/mixed-bounds.out")" -eq 8
 grep -q 'leaq 7(%rax), %rbx' "$tmp/mixed-bounds.out"
+
+"$cli" scan tests/stack.s > "$tmp/stack.findings"
+grep -q 'dropPrivateStackPushPop64 .* -8 B stack' "$tmp/stack.findings"
+grep -q 'dropEmptyStackFrame64 .* -4096 B stack' "$tmp/stack.findings"
+"$cli" rewrite tests/stack.s > "$tmp/stack.s"
+grep -qx '    leaq 5(%rdi), %r9' "$tmp/stack.s"
+"$cli" rewrite "$tmp/stack.s" > "$tmp/stack.second"
+cmp "$tmp/stack.s" "$tmp/stack.second"
+check_binaries Stack tests/stack.s "$tmp/stack.s" 19
+
+cat > "$tmp/stack-barriers.s" <<'ASM'
+.text
+    leaq -32(%rsp), %rsp
+    pushq %rax
+    popq %rbx
+    leaq 32(%rsp), %rsp
+    nop
+    leaq -32(%rsp), %rsp
+    movq %rsp, %rbx
+    leaq 32(%rsp), %rsp
+    nop
+    leaq -32(%rsp), %rsp
+    movq (%rsp), %rbx
+    leaq 32(%rsp), %rsp
+    nop
+    leaq -32(%rsp), %rsp
+    call .Lcallee
+    leaq 32(%rsp), %rsp
+    nop
+    leaq -32(%rsp), %rsp
+.Lcallee:
+    leaq 32(%rsp), %rsp
+    nop
+    leaq -32(%rsp), %rsp
+    movq %rax, %rbx
+    leaq 64(%rsp), %rsp
+    ret
+ASM
+"$cli" rewrite "$tmp/stack-barriers.s" > "$tmp/stack-barriers.out"
+cmp "$tmp/stack-barriers.s" "$tmp/stack-barriers.out"
+
+cat > "$tmp/nested-stack.s" <<'ASM'
+.text
+    leaq -32(%rsp), %rsp
+    movq %rax, %rbx
+    leaq -64(%rsp), %rsp
+    notq %rax
+    leaq 64(%rsp), %rsp
+    bswapq %rbx
+    leaq 32(%rsp), %rsp
+    ret
+ASM
+cat > "$tmp/nested-stack.expected" <<'ASM'
+.text
+    movq %rax, %rbx
+    notq %rax
+    bswapq %rbx
+    ret
+ASM
+"$cli" rewrite "$tmp/nested-stack.s" > "$tmp/nested-stack.out"
+cmp "$tmp/nested-stack.expected" "$tmp/nested-stack.out"

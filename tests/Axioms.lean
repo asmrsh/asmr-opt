@@ -5,7 +5,7 @@ open Lean in
 run_cmd do
   let allowed := [`propext, `Classical.choice, `Quot.sound]
   let rules := AsmrOpt.Rule.all.map fun rule => Name.str `AsmrOpt rule.theoremName
-  let dispatch := [`AsmrOpt.single, `AsmrOpt.pair, `AsmrOpt.triple,
+  let dispatch := [`AsmrOpt.single, `AsmrOpt.pair, `AsmrOpt.triple, `AsmrOpt.stackFrame, `AsmrOpt.privatePushPop,
                    `AsmrOpt.PairRewrite.inContext, `AsmrOpt.PairRewrite.fewer,
                    `AsmrOpt.TripleRewrite.inContext, `AsmrOpt.TripleRewrite.fewer]
   for decl in rules ++ dispatch do

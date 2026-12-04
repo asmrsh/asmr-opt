@@ -19,7 +19,7 @@ make check
 
 ## 规则
 
-源和目标均用 AT&T 的源操作数在前顺序。以下定理和可执行匹配器位于 [AsmrOpt/Rules.lean](AsmrOpt/Rules.lean)。来源列区分公开汇编先例、已有等价原理和本项目推导。公开首发仍待核实的规则标为「本项目推导 · 首发未核实」。
+源和目标均用 AT&T 的源操作数在前顺序。定理和可执行匹配器位于 [Rules.lean](AsmrOpt/Rules.lean) 和 [Stack.lean](AsmrOpt/Stack.lean)。来源列区分公开汇编先例、已有等价原理和本项目推导。公开首发仍待核实的规则标为「本项目推导 · 首发未核实」。
 
 | 规则 | 变换 | Lean 定理 | 发现来源 |
 | --- | --- | --- | --- |
@@ -39,12 +39,29 @@ make check
 | 取反之间的 LEA | `notq r; leaq k(r), r; notq r` → `leaq delta(r), r`，其中 `delta = -k` 能用有符号 32 位表示 | `negateLeaBetweenNot64` | 本项目推导 · 首发未核实 |
 | 消除取反前后的等位移 LEA | `leaq k(r), r; notq r; leaq k(r), r` → `notq r` | `dropEqualLeaAroundNot64` | 本项目推导 · 首发未核实 |
 | 合并取反前后的不同位移 | `leaq a(r), r; notq r; leaq b(r), r` → `notq r; leaq delta(r), r`，其中 `a ≠ b` 且 `delta = b-a` 能用有符号 32 位表示 | `fuseLeaAroundNot64` | 本项目推导 · 首发未核实 |
+| 省略未使用的栈空间 | 删除同一段直线代码两端互相抵消的 `leaq -n(%rsp), %rsp` 和 `leaq n(%rsp), %rsp`，中间指令都必须与栈指针无关 | `dropEmptyStackFrame64` | [已有省略空帧的做法](https://llvm.googlesource.com/llvm/%2B/refs/heads/master/lib/Target/X86/X86FrameLowering.cpp) |
+| 去除私有临时槽读写 | `pushq src; popq dst` → `movq src, dst`，要求 `pushq` 行有 `# asmr-opt: private-stack` 注释 | `dropPrivateStackPushPop64` | [公开替换先例](https://people.cs.umass.edu/~verts/cmpsci201/spr_2004/Lecture_34_2004-05-03_Compiler_Issues.pdf#page=2) |
 
-[指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。每个定理对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
+[指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。普通规则对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。私有临时槽规则证明寄存器、RFLAGS 以及临时槽之外的每一个内存字节相等。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
 
-文本扫描匹配显式通用寄存器，并排除栈指针。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
+文本扫描匹配显式通用寄存器。参与改写的栈指针操作限于 `leaq disp(%rsp), %rsp` 调整，`pushq` 和 `popq` 的操作数必须是其他通用寄存器。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
 
 证明覆盖局部指令序列结束时的机器状态。源码解析、GNU as 和对应的 x86-64 指令语义属于验证边界。改写会移动代码地址，适用于通过标签引用代码的程序。固定布局、读取或修改自身代码、依赖指令间单步事件和执行时间的程序超出这个模型。
+
+## 栈空间
+
+```asm
+    leaq -4096(%rsp), %rsp
+    pushq %rdi # asmr-opt: private-stack
+    popq %rax
+    leaq 4096(%rsp), %rsp
+```
+
+这段代码可改写为 `movq %rdi, %rax`。注释声明 `pushq` 写入的 8 字节是普通、可写的私有临时槽，本次 `popq` 读回后，程序和其他执行上下文都不会观察该值。该规则保留槽外的内存，并移除一次栈写和一次栈读。低位寄存器的 `pushq; popq` 也可能比一条 64 位 `movq` 少一个编码字节，此规则优先减少栈访问。
+
+空帧规则可覆盖多条寄存器指令。调用、标签、显式访问栈指针或者内存的未建模指令都会截断匹配。扫描报告每处替换去除的局部栈字节数。程序级峰值还取决于其他栈帧和实际访问的页。
+
+`make stack-rss` 用只通过已标注临时槽访问栈的合成程序测试 Linux 的驻留内存。程序本来会触碰 512 个 4 KiB 栈页，移除读写后，`/proc/<pid>/smaps` 的 `[stack]` RSS 从 2060 KiB 降到 12 KiB。
 
 ## 验证
 

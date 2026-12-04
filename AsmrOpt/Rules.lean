@@ -95,6 +95,7 @@ inductive Rule where
   | selfMov64 | duplicateMov | overwrittenMov | copyBack64 | doubleNot64 | doubleBswap64
   | zeroLea64 | lea64 | movLea64 | notCopy64 | bswapCopy64
   | notBswap64 | bswapNot64 | notLea64 | equalLeaNot64 | leaNot64
+  | emptyStackFrame64 | privateStackPushPop64
 
 def Rule.theoremName : Rule → String
   | .selfMov64 => "dropSelfMov64"
@@ -113,11 +114,14 @@ def Rule.theoremName : Rule → String
   | .notLea64 => "negateLeaBetweenNot64"
   | .equalLeaNot64 => "dropEqualLeaAroundNot64"
   | .leaNot64 => "fuseLeaAroundNot64"
+  | .emptyStackFrame64 => "dropEmptyStackFrame64"
+  | .privateStackPushPop64 => "dropPrivateStackPushPop64"
 
 def Rule.all : List Rule :=
   [.selfMov64, .duplicateMov, .overwrittenMov, .copyBack64, .doubleNot64, .doubleBswap64,
    .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64,
-   .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64]
+   .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64,
+   .emptyStackFrame64, .privateStackPushPop64]
 
 inductive Retain where
   | neither | first | second | replaceSecond (instruction : Instr)

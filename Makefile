@@ -2,7 +2,7 @@ LAKE ?= lake
 ASMR ?= asmr
 BENCHMARK ?= benchmark
 
-.PHONY: all check benchmark clean
+.PHONY: all check benchmark stack-rss clean
 all:
 	$(LAKE) build
 	$(ASMR) build
@@ -19,6 +19,9 @@ benchmark: all
 	ld -o build/benchmark-original build/benchmark-original.o
 	ld -o build/benchmark-rewritten build/benchmark-rewritten.o
 	hyperfine --warmup 3 --runs 15 --shell=none build/benchmark-original build/benchmark-rewritten
+
+stack-rss: all
+	python3 tests/stack-rss.py
 
 clean:
 	$(LAKE) clean
