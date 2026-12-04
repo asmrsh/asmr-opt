@@ -29,15 +29,22 @@ make check
 | 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` |
 | 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` |
 | 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` |
+| 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` |
+| 合并地址计算 | `leaq a(base), dst; leaq b(dst), dst` 合为 `leaq sum(base), dst`，其中 `sum = a+b` 在有符号 32 位范围内 | `fuseLea64` |
+| 合并复制和地址计算 | `movq src, dst; leaq a(dst), dst` 合为 `leaq a(src), dst` | `fuseMovLea64` |
+| 在目的寄存器取反 | `notq src; movq src, dst; notq src` 改为 `movq src, dst; notq dst`，且 `src ≠ dst` | `moveNotToDestination64` |
+| 在目的寄存器反转字节 | `bswapq src; movq src, dst; bswapq src` 改为 `movq src, dst; bswapq dst`，且 `src ≠ dst` | `moveBswapToDestination64` |
 
-[指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。每个定理对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。匹配器返回的每个替换都携带证明，双指令匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
+[指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。每个定理对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
 
-文本扫描只匹配显式的寄存器操作数，并排除栈指针。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
+文本扫描匹配显式通用寄存器，并排除栈指针。LEA 规则匹配单基址和规范的有符号十进制位移，省略位移视为零。标签、指令和受支持的汇编指示语都会形成边界，空行和普通注释可穿过。文件使用默认 GNU as 64 位 AT&T 语法，支持独立标签、`.text`、`.globl`/`.global`、函数的 `.type`/`.size` 及 GNU-stack 声明。包含宏、include、编码指令、语法或位宽切换的文件会被跳过。
 
 证明覆盖局部指令序列结束时的机器状态。源码解析、GNU as 和对应的 x86-64 指令语义属于验证边界。改写会移动代码地址，适用于通过标签引用代码的程序。固定布局、读取或修改自身代码、依赖指令间单步事件和执行时间的程序超出这个模型。
 
 ## 验证
 
-`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。测试程序删掉 8 条指令，`.text` 从 73 字节降到 50 字节。
+`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。基础测试删掉 8 条指令，`.text` 从 73 字节降到 50 字节。高阶测试删掉 5 条指令，`.text` 从 95 字节降到 79 字节，并检查了有符号 32 位位移的上下界以及改写前后的进位标志。
 
 `make benchmark` 使用 Hyperfine 对比同一个 8000 万次迭代的循环。它每次迭代移除两条 `notq` 和两条 `bswapq`。在 i9-12900HX 上，15 次测量均值从 106.9 ms 降至 20.4 ms。该结果针对这个循环，实际程序的收益取决于 CPU 和指令上下文。
+
+`make benchmark BENCHMARK=lea-benchmark` 把循环内 3 条 `leaq` 合为 1 条，循环体缩短 8 字节。在同一台 i9-12900HX 上分别绑到性能核和能效核，各测量 25 次。性能核均值为 17.0 → 17.2 ms，没有观测到加速。能效核均值为 67.6 → 23.0 ms，约加速 2.9 倍。

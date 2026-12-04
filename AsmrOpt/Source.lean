@@ -20,15 +20,43 @@ private def parseReg (width : Width) (text : String) : Option Reg := do
     name == (match width with | .w64 => q | .w32 => l)
   return reg
 
+private def parseDisp (raw : String) : Option Disp32 := do
+  let token := trim raw
+  let n ← if token.isEmpty then some 0 else token.toInt?
+  -- GAS interprets decimal-looking numbers with leading zeroes as octal.
+  if token.isEmpty || token == toString n then
+    if valid : FitsDisp32 n then some ⟨n, valid⟩ else none
+  else none
+
 private def parseInstr (op operands : String) : Option Instr := do
   match op.toLower with
   | "movq" | "movl" =>
     let width := if op.toLower == "movq" then Width.w64 else Width.w32
     let [src, dst] := operands.splitOn "," | none
     return .mov width (← parseReg width src) (← parseReg width dst)
+  | "leaq" =>
+    let [address, dst] := operands.splitOn "," | none
+    let [offset, base] := (trim address).splitOn "(" | none
+    unless base.endsWith ")" do none
+    return .lea (← parseReg .w64 (base.dropEnd 1).toString) (← parseReg .w64 dst)
+      (← parseDisp offset)
   | "notq" => return .complement (← parseReg .w64 operands)
   | "bswapq" => return .bswap (← parseReg .w64 operands)
   | _ => none
+
+private def formatReg (width : Width) (reg : Reg) : String :=
+  match regNames.find? (fun (r, _, _) => decide (reg = r)) with
+  | some (_, q, l) => match width with | .w64 => q | .w32 => l
+  | none => match width with | .w64 => "%rsp" | .w32 => "%esp"
+
+private def formatInstr : Instr → String
+  | .mov .w64 src dst => s!"movq {formatReg .w64 src}, {formatReg .w64 dst}"
+  | .mov .w32 src dst => s!"movl {formatReg .w32 src}, {formatReg .w32 dst}"
+  | .complement reg => s!"notq {formatReg .w64 reg}"
+  | .bswap reg => s!"bswapq {formatReg .w64 reg}"
+  | .lea base dst disp =>
+    let offset := if disp.val == 0 then "" else toString disp.val
+    s!"leaq {offset}({formatReg .w64 base}), {formatReg .w64 dst}"
 
 private def symbolStart (c : Char) : Bool := c.isAlpha || c == '_'
 
@@ -118,26 +146,55 @@ private structure Search where
   pending : List (Nat × Instr) := []
   findings : Array Finding := #[]
   deleted : Std.HashSet Nat := {}
+  replacements : Std.HashMap Nat Instr := {}
 
 private def Search.record (search : Search) (change : Finding) : Search :=
   { search with findings := search.findings.push change,
                 deleted := change.removed.foldl (·.insert ·) search.deleted }
 
-private def visit (current : Nat) (instr : Instr) (search : Search) :
-    List (Nat × Instr) → Search
-  | [] => { search with pending := [(current, instr)] }
-  | (earlier, prev) :: rest =>
-    match pair prev instr with
-    | none => { search with pending := (current, instr) :: (earlier, prev) :: rest }
-    | some rewrite =>
-      let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed⟩
-      match rewrite.retain with
-      | .neither =>
-        { search.record (found [earlier, current]) with pending := rest }
-      | .first =>
-        { search.record (found [current]) with pending := (earlier, prev) :: rest }
-      | .second =>
-        visit current instr (search.record (found [earlier])) rest
+private def visit (current : Nat) (instr : Instr) (initial : Search) : Search := Id.run do
+  -- Replay changed instructions so a new match can consume the rewritten suffix.
+  -- A rewrite reduces the combined queue and stack length.
+  let mut queue := [(current, instr)]
+  let mut search := initial
+  while let (current, instr) :: rest := queue do
+    queue := rest
+    if let some rewrite := single instr then
+      search := search.record ⟨rewrite.rule, current + 1, current + 1, [current]⟩
+      continue
+    if let (middle, mid) :: (earlier, prev) :: prior := search.pending then
+      if let some rewrite := triple prev mid instr then
+        search := { search.record ⟨rewrite.rule, earlier + 1, current + 1, [earlier]⟩ with
+                    pending := prior
+                    replacements := search.replacements.insert current rewrite.last }
+        queue := (middle, mid) :: (current, rewrite.last) :: queue
+        continue
+    if let (earlier, prev) :: prior := search.pending then
+      if let some rewrite := pair prev instr then
+        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed⟩
+        match rewrite.retain with
+        | .neither =>
+          search := { search.record (found [earlier, current]) with pending := prior }
+        | .first =>
+          search := search.record (found [current])
+        | .second =>
+          search := { search.record (found [earlier]) with pending := prior }
+          queue := (current, instr) :: queue
+        | .replaceSecond replacement =>
+          search := { search.record (found [earlier]) with
+                      pending := prior
+                      replacements := search.replacements.insert current replacement }
+          queue := (current, replacement) :: queue
+        continue
+    search := { search with pending := (current, instr) :: search.pending }
+  return search
+
+private def renderReplacement (line : SourceLine) (instr : Instr) : String :=
+  let indent := (line.original.takeWhile (fun c => c == ' ' || c == '\t')).toString
+  let suffix := (line.original.dropWhile (· != '#')).toString
+  let ending := if !suffix.isEmpty then " " ++ suffix
+    else if line.original.endsWith "\r" then "\r" else ""
+  indent ++ formatInstr instr ++ ending
 
 structure Result where
   output : String
@@ -152,17 +209,15 @@ def optimize (text : String) : Except String Result := do
     let line ← (parseLine raw).mapError fun err => s!"{index + 1}: {err}"
     lines := lines.push line
     if let some instr := line.instruction then
-      if let some rewrite := single instr then
-        search := search.record ⟨rewrite.rule, index + 1, index + 1, [index]⟩
-      else
-        search := visit index instr search search.pending
+      search := visit index instr search
     else if !line.transparent then
       search := { search with pending := [] }
   let mut output := #[]
   for index in [:lines.size] do
     let line := lines[index]!
     if !search.deleted.contains index then
-      output := output.push line.original
+      let rewritten := (search.replacements[index]?).map (renderReplacement line)
+      output := output.push (rewritten.getD line.original)
     else if !(trim line.comment).isEmpty then
       output := output.push line.comment
   return ⟨"\n".intercalate output.toList, search.findings, search.deleted.size⟩

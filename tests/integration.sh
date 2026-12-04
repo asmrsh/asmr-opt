@@ -6,8 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 6
+test "$(wc -l < "$tmp/rules")" -eq 11
 "$cli" scan tests/fixture.s > "$tmp/findings"
+"$cli" scan tests/advanced.s >> "$tmp/findings"
 while IFS= read -r theorem; do
     grep -q "${theorem#AsmrOpt.}" "$tmp/findings"
 done < "$tmp/rules"
@@ -74,3 +75,73 @@ grep -q '1 file(s) scanned, 1 skipped, 8 removable instruction(s)' "$tmp/summary
 
 ln -s "$cli" "$tmp/asmr-opt"
 (cd "$tmp" && ./asmr-opt rules) | cmp "$tmp/rules" -
+
+"$cli" rewrite tests/advanced.s > "$tmp/advanced.s"
+"$cli" rewrite "$tmp/advanced.s" > "$tmp/advanced.second"
+cmp "$tmp/advanced.s" "$tmp/advanced.second"
+grep -qx '    # intermediate address' "$tmp/advanced.s"
+grep -qx '    leaq -3(%r8), %r9 # final address' "$tmp/advanced.s"
+grep -qx '    leaq 12(%r9), %r10' "$tmp/advanced.s"
+grep -qx '    notq %r11 # complemented result' "$tmp/advanced.s"
+grep -qx '    bswapq %r12' "$tmp/advanced.s"
+as --64 -o "$tmp/advanced-original.o" tests/advanced.s
+as --64 -o "$tmp/advanced-rewritten.o" "$tmp/advanced.s"
+for kind in original rewritten; do
+    objcopy -O binary -j .text "$tmp/advanced-$kind.o" "$tmp/advanced-$kind.text"
+    ld -o "$tmp/advanced-$kind" "$tmp/advanced-$kind.o"
+    "$tmp/advanced-$kind"
+done
+original_bytes=$(wc -c < "$tmp/advanced-original.text")
+rewritten_bytes=$(wc -c < "$tmp/advanced-rewritten.text")
+test "$((original_bytes - rewritten_bytes))" -eq 16
+printf 'Advanced .text: %s -> %s bytes; both binaries passed\n' "$original_bytes" "$rewritten_bytes"
+
+cat > "$tmp/bounds.s" <<'ASM'
+.text
+    leaq 2147483647(%rdi), %rax
+    leaq 1(%rax), %rax
+    nop
+    leaq -2147483648(%rdi), %rax
+    leaq -1(%rax), %rax
+    nop
+    leaq 42(%rax), %rax
+    leaq -42(%rax), %rax
+    nop
+    leaq 2147483646(%rdi), %rax
+    leaq 1(%rax), %rax
+    nop
+    leaq -2147483647(%rdi), %rax
+    leaq -1(%rax), %rax
+    nop
+    leaq 1(%rdi), %rax
+    leaq 1(%rax), %rcx
+    nop
+    leaq 010(%rdi), %rax
+    leaq 1(%rax), %rax
+    nop
+    leaq 4(%rdi,%rsi,2), %rax
+    leaq 1(%rax), %rax
+    nop
+    notq %rdi
+    movl %edi, %eax
+    notq %rdi
+    nop
+    bswapq %rax
+    movq %rax, %rdx
+.Lboundary:
+    bswapq %rax
+    ret
+ASM
+"$cli" rewrite "$tmp/bounds.s" > "$tmp/bounds.out"
+test "$(grep -c 'leaq 2147483647(%rdi), %rax' "$tmp/bounds.out")" -eq 2
+test "$(grep -c 'leaq -2147483648(%rdi), %rax' "$tmp/bounds.out")" -eq 2
+test "$(grep -c 'leaq -1(%rax), %rax' "$tmp/bounds.out")" -eq 1
+test "$(grep -c 'leaq 1(%rax), %rax' "$tmp/bounds.out")" -eq 3
+grep -q 'leaq 1(%rax), %rcx' "$tmp/bounds.out"
+grep -q 'leaq 010(%rdi), %rax' "$tmp/bounds.out"
+grep -q 'leaq 4(%rdi,%rsi,2), %rax' "$tmp/bounds.out"
+test "$(grep -c 'notq %rdi' "$tmp/bounds.out")" -eq 2
+test "$(grep -c 'bswapq %rax' "$tmp/bounds.out")" -eq 2
+if grep -q '42(%rax)' "$tmp/bounds.out"; then
+    exit 1
+fi

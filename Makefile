@@ -1,5 +1,6 @@
 LAKE ?= lake
 ASMR ?= asmr
+BENCHMARK ?= benchmark
 
 .PHONY: all check benchmark clean
 all:
@@ -12,8 +13,8 @@ check: all
 	sh tests/integration.sh
 
 benchmark: all
-	build/asmr-opt rewrite tests/benchmark.s > build/benchmark-rewritten.s
-	as --64 -o build/benchmark-original.o tests/benchmark.s
+	build/asmr-opt rewrite tests/$(BENCHMARK).s > build/benchmark-rewritten.s
+	as --64 -o build/benchmark-original.o tests/$(BENCHMARK).s
 	as --64 -o build/benchmark-rewritten.o build/benchmark-rewritten.s
 	ld -o build/benchmark-original build/benchmark-original.o
 	ld -o build/benchmark-rewritten build/benchmark-rewritten.o

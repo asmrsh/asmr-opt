@@ -11,10 +11,16 @@ inductive Width where
   | w32 | w64
   deriving DecidableEq, Repr
 
+def FitsDisp32 (n : Int) : Prop := -2147483648 ≤ n ∧ n ≤ 2147483647
+  deriving Decidable
+
+abbrev Disp32 := { n : Int // FitsDisp32 n }
+
 inductive Instr where
   | mov (width : Width) (src dst : Reg)
   | complement (dst : Reg)
   | bswap (dst : Reg)
+  | lea (base dst : Reg) (disp : Disp32)
   deriving DecidableEq, Repr
 
 structure State where
@@ -47,6 +53,15 @@ def write (s : State) (dst : Reg) (value : BitVec 64) : State :=
   funext q
   split <;> simp_all
 
+theorem write_commute (s : State) (a b : Reg) (x y : BitVec 64) (h : a ≠ b) :
+    write (write s a x) b y = write (write s b y) a x := by
+  simp only [write, State.mk.injEq, and_true]
+  funext q
+  by_cases ha : q = a
+  · subst q
+    simp [h]
+  · simp [ha]
+
 def moveValue (width : Width) (x : BitVec 64) : BitVec 64 :=
   match width with
   | .w32 => x &&& 0xffffffff
@@ -69,6 +84,7 @@ def step (i : Instr) (s : State) : State :=
   | .mov width src dst => write s dst (moveValue width (s.gpr src))
   | .complement dst => write s dst (~~~s.gpr dst)
   | .bswap dst => write s dst (reverseBytes (s.gpr dst))
+  | .lea base dst disp => write s dst (s.gpr base + BitVec.ofInt 64 disp.val)
 
 def run (code : List Instr) (s : State) : State :=
   code.foldl (fun current i => step i current) s
