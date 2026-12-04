@@ -19,28 +19,28 @@ make check
 
 ## 规则
 
-源和目标均用 AT&T 的源操作数在前顺序。定理和可执行匹配器位于 [Rules.lean](AsmrOpt/Rules.lean) 和 [Stack.lean](AsmrOpt/Stack.lean)。来源列注明公开汇编先例，或列出整理成 x86-64 窥孔规则所依据的原理。
+源和目标均用 AT&T 的源操作数在前顺序。定理和可执行匹配器位于 [Rules.lean](AsmrOpt/Rules.lean) 和 [Stack.lean](AsmrOpt/Stack.lean)。规则表列出每条替换的推导依据和相关参考资料。
 
-| 规则 | 变换 | Lean 定理 | 发现来源 |
+| 规则 | 变换 | Lean 定理 | 推导依据与参考资料 |
 | --- | --- | --- | --- |
-| 64 位自复制 | 删除 `movq r, r` | `dropSelfMov64` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
-| 重复复制 | 保留两条相同 `movq` 或 `movl` 中的第一条 | `dropDuplicateMov` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
-| 覆盖前一次复制 | 连续写同一目的寄存器，且后一次的源独立于该目的寄存器时，保留后一次 | `dropOverwrittenMov` | [已有死复制消除](https://www.llvm.org/doxygen/MachineCopyPropagation_8cpp_source.html#l01018) |
-| 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` | [公开汇编先例](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
-| 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` | [已有双重取反恒等式](https://lean-lang.org/doc/api/Init/Data/BitVec/Lemmas.html#BitVec.not_not) |
-| 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` | [已有 LLVM IR 先例](https://llvm.org/doxygen/InstructionSimplify_8cpp_source.html#l06777) |
-| 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` | [已有等价空操作](https://kib.kiev.ua/x86docs/AMD/Optimization/22007J-Athlon_code_optimization_guide.pdf#page=81) |
+| 64 位自复制 | 删除 `movq r, r` | `dropSelfMov64` | 寄存器自复制恒等，[PeepHole Optimizer 规则表](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 重复复制 | 保留两条相同 `movq` 或 `movl` 中的第一条 | `dropDuplicateMov` | 同宽复制的幂等性，[PeepHole Optimizer 规则表](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 覆盖前一次复制 | 连续写同一目的寄存器，且后一次的源独立于该目的寄存器时，保留后一次 | `dropOverwrittenMov` | 死复制消除，[LLVM MachineCopyPropagation](https://www.llvm.org/doxygen/MachineCopyPropagation_8cpp_source.html#l01018) |
+| 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` | 反向复制保持源寄存器的值，[PeepHole Optimizer 规则表](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` | 双重取反恒等式，[Lean 位向量引理](https://lean-lang.org/doc/api/Init/Data/BitVec/Lemmas.html#BitVec.not_not) |
+| 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` | 两次字节反转恢复原值，[LLVM IR 化简](https://llvm.org/doxygen/InstructionSimplify_8cpp_source.html#l06777) |
+| 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` | 零位移地址恒等，[AMD 优化指南中的 32 位示例](https://kib.kiev.ua/x86docs/AMD/Optimization/22007J-Athlon_code_optimization_guide.pdf#page=81) |
 | 合并地址计算 | `leaq a(base), dst; leaq b(dst), dst` 合为 `leaq sum(base), dst`，其中 `sum = a+b` 在有符号 32 位范围内 | `fuseLea64` | 基于位移加法结合律整理 |
 | 合并复制和地址计算 | `movq src, dst; leaq a(dst), dst` 合为 `leaq a(src), dst` | `fuseMovLea64` | 基于寄存器复制传播整理 |
 | 在目的寄存器取反 | `notq src; movq src, dst; notq src` 改为 `movq src, dst; notq dst`，且 `src ≠ dst` | `moveNotToDestination64` | 基于按位取反的对合性质整理 |
 | 在目的寄存器反转字节 | `bswapq src; movq src, dst; bswapq src` 改为 `movq src, dst; bswapq dst`，且 `src ≠ dst` | `moveBswapToDestination64` | 基于字节反转的对合性质整理 |
-| 消除字节反转前后的取反 | `notq r; bswapq r; notq r` → `bswapq r` | `dropNotAroundBswap64` | [已有位运算交换律](https://reviews.llvm.org/D6407) · x86-64 窥孔规则整理 |
-| 消除取反前后的字节反转 | `bswapq r; notq r; bswapq r` → `notq r` | `dropBswapAroundNot64` | [已有位运算交换律](https://reviews.llvm.org/D6407) · x86-64 窥孔规则整理 |
+| 消除字节反转前后的取反 | `notq r; bswapq r; notq r` → `bswapq r` | `dropNotAroundBswap64` | 字节反转与按位取反可交换，[LLVM 字节反转与位运算变换](https://reviews.llvm.org/D6407) · x86-64 窥孔规则整理 |
+| 消除取反前后的字节反转 | `bswapq r; notq r; bswapq r` → `notq r` | `dropBswapAroundNot64` | 字节反转与按位取反可交换，[LLVM 字节反转与位运算变换](https://reviews.llvm.org/D6407) · x86-64 窥孔规则整理 |
 | 取反之间的 LEA | `notq r; leaq k(r), r; notq r` → `leaq delta(r), r`，其中 `delta = -k` 必须在 `int32` 范围内 | `negateLeaBetweenNot64` | 基于二补数恒等式推导 · x86-64（`notq` / `leaq`）窥孔规则整理 |
 | 消除取反前后的等位移 LEA | `leaq k(r), r; notq r; leaq k(r), r` → `notq r`，无需编码新位移 | `dropEqualLeaAroundNot64` | 基于二补数恒等式推导 · x86-64（`notq` / `leaq`）窥孔规则整理 |
 | 合并取反前后的不同位移 | `leaq a(r), r; notq r; leaq b(r), r` → `notq r; leaq delta(r), r`，其中 `a ≠ b` 且 `delta = b-a` 必须在 `int32` 范围内 | `fuseLeaAroundNot64` | 基于二补数恒等式推导 · x86-64（`notq` / `leaq`）窥孔规则整理 |
-| 省略未使用的栈空间 | 删除同一段直线代码两端互相抵消的 `leaq -n(%rsp), %rsp` 和 `leaq n(%rsp), %rsp`，中间指令都必须与栈指针无关 | `dropEmptyStackFrame64` | [GCC 3.0（2001）讨论了未使用帧](https://github.com/gcc-mirror/gcc/blob/releases/gcc-3.0/gcc/regmove.c#L2244-L2261)，[Zilles（2002）描述了删除成对栈调整](https://zilles.cs.illinois.edu/papers/zilles-phdthesis.pdf#page=50) |
-| 去除私有临时槽读写 | `pushq src; popq dst` → `movq src, dst`，要求 `pushq` 行有 `# asmr-opt: private-stack` 注释 | `dropPrivateStackPushPop64` | [Tanenbaum 等（1989）的搬运示例](https://research.vu.nl/en/publications/the-design-of-very-fast-portable-compilers/)，[UMass（2004）的通用替换](https://people.cs.umass.edu/~verts/cmpsci201/spr_2004/Lecture_34_2004-05-03_Compiler_Issues.pdf#page=2) |
+| 省略未使用的栈空间 | 删除同一段直线代码两端互相抵消的 `leaq -n(%rsp), %rsp` 和 `leaq n(%rsp), %rsp`，中间指令都必须与栈指针无关 | `dropEmptyStackFrame64` | 无栈依赖时，成对的栈指针调整抵消，[GCC 栈调整分析](https://github.com/gcc-mirror/gcc/blob/releases/gcc-3.0/gcc/regmove.c#L2244-L2261)，[Zilles 的栈指针优化](https://zilles.cs.illinois.edu/papers/zilles-phdthesis.pdf#page=50) |
+| 去除私有临时槽读写 | `pushq src; popq dst` → `movq src, dst`，要求 `pushq` 行有 `# asmr-opt: private-stack` 注释 | `dropPrivateStackPushPop64` | 私有临时槽的写入值可直接传给目的寄存器，[Tanenbaum 等的搬运示例](https://research.vu.nl/en/publications/the-design-of-very-fast-portable-compilers/)，[UMass 的窥孔优化示例](https://people.cs.umass.edu/~verts/cmpsci201/spr_2004/Lecture_34_2004-05-03_Compiler_Issues.pdf#page=2) |
 
 `notq` / `leaq` 规则在 64 位模 $2^{64}$ 算术下使用 $\sim(\sim x+k)=x-k$ 和 $\sim(x+a)+b=\sim x+(b-a)$。生成新的 `leaq` 时，先在整数上计算 `-k` 或 `b-a`，结果必须在 `[-2147483648, 2147483647]` 内。位移超出范围时保留原序列。比如 `k = INT32_MIN` 时，`-k` 无法编码；两条等位移的 `leaq` 仍能直接抵消，因为替换只保留 `notq`。
 
