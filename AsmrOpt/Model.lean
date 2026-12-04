@@ -79,6 +79,33 @@ theorem reverseBytes_involutive (x : BitVec 64) : reverseBytes (reverseBytes x) 
   unfold reverseBytes
   bv_decide
 
+private theorem extractNot {x : BitVec 64} {start length : Nat}
+    (fits : start + length ≤ 64) :
+    (~~~x).extractLsb' start length = ~~~(x.extractLsb' start length) := by
+  ext i bound
+  simp
+  omega
+
+theorem reverseBytes_not (x : BitVec 64) : reverseBytes (~~~x) = ~~~(reverseBytes x) := by
+  unfold reverseBytes
+  simp (disch := decide) only [extractNot]
+  repeat rw [BitVec.not_append]
+
+private theorem complement_add (x offset : BitVec 64) :
+    ~~~(x + offset) = (~~~x) - offset := by
+  rw [BitVec.not_eq_neg_add (x + offset), BitVec.not_eq_neg_add x, BitVec.neg_add]
+  simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc]
+  rw [BitVec.add_comm (-offset) (-(1#64))]
+
+theorem complement_add_complement (x offset : BitVec 64) :
+    ~~~((~~~x) + offset) = x + -offset := by
+  rw [complement_add, BitVec.not_not, BitVec.sub_eq_add_neg]
+
+theorem add_complement_add (x a b : BitVec 64) :
+    (~~~(x + a)) + b = (~~~x) + (b - a) := by
+  rw [complement_add, BitVec.sub_eq_add_neg, BitVec.add_assoc, BitVec.add_comm (-a) b,
+    ← BitVec.sub_eq_add_neg]
+
 def step (i : Instr) (s : State) : State :=
   match i with
   | .mov width src dst => write s dst (moveValue width (s.gpr src))

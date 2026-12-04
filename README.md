@@ -34,6 +34,11 @@ make check
 | 合并复制和地址计算 | `movq src, dst; leaq a(dst), dst` 合为 `leaq a(src), dst` | `fuseMovLea64` | 本项目推导 · 首发未核实 |
 | 在目的寄存器取反 | `notq src; movq src, dst; notq src` 改为 `movq src, dst; notq dst`，且 `src ≠ dst` | `moveNotToDestination64` | 本项目推导 · 首发未核实 |
 | 在目的寄存器反转字节 | `bswapq src; movq src, dst; bswapq src` 改为 `movq src, dst; bswapq dst`，且 `src ≠ dst` | `moveBswapToDestination64` | 本项目推导 · 首发未核实 |
+| 消除字节反转前后的取反 | `notq r; bswapq r; notq r` → `bswapq r` | `dropNotAroundBswap64` | [已有位运算交换律](https://reviews.llvm.org/D6407)，汇编形式首发未核实 |
+| 消除取反前后的字节反转 | `bswapq r; notq r; bswapq r` → `notq r` | `dropBswapAroundNot64` | [已有位运算交换律](https://reviews.llvm.org/D6407)，汇编形式首发未核实 |
+| 取反之间的 LEA | `notq r; leaq k(r), r; notq r` → `leaq delta(r), r`，其中 `delta = -k` 能用有符号 32 位表示 | `negateLeaBetweenNot64` | 本项目推导 · 首发未核实 |
+| 消除取反前后的等位移 LEA | `leaq k(r), r; notq r; leaq k(r), r` → `notq r` | `dropEqualLeaAroundNot64` | 本项目推导 · 首发未核实 |
+| 合并取反前后的不同位移 | `leaq a(r), r; notq r; leaq b(r), r` → `notq r; leaq delta(r), r`，其中 `a ≠ b` 且 `delta = b-a` 能用有符号 32 位表示 | `fuseLeaAroundNot64` | 本项目推导 · 首发未核实 |
 
 [指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。每个定理对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
 
@@ -43,7 +48,7 @@ make check
 
 ## 验证
 
-`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。基础测试删掉 8 条指令，`.text` 从 73 字节降到 50 字节。高阶测试删掉 5 条指令，`.text` 从 95 字节降到 79 字节，并检查了有符号 32 位位移的上下界以及改写前后的进位标志。
+`make check` 检查证明的公理依赖、CLI 规则与定理名、32 位零扩展、标签边界以及原程序和改写程序的运行结果。基础测试删掉 8 条指令，`.text` 从 73 字节降到 50 字节。高阶测试删掉 5 条指令，`.text` 从 95 字节降到 79 字节，并检查了有符号 32 位位移的上下界以及改写前后的进位标志。 混合指令测试删掉 9 条指令，`.text` 从 148 字节降到 112 字节，并验证了位移取负或求差超出编码范围时的行为。
 
 `make benchmark` 使用 Hyperfine 对比同一个 8000 万次迭代的循环。它每次迭代移除两条 `notq` 和两条 `bswapq`。在 i9-12900HX 上，15 次测量均值从 106.9 ms 降至 20.4 ms。该结果针对这个循环，实际程序的收益取决于 CPU 和指令上下文。
 

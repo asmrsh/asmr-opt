@@ -164,10 +164,18 @@ private def visit (current : Nat) (instr : Instr) (initial : Search) : Search :=
       continue
     if let (middle, mid) :: (earlier, prev) :: prior := search.pending then
       if let some rewrite := triple prev mid instr then
-        search := { search.record ⟨rewrite.rule, earlier + 1, current + 1, [earlier]⟩ with
-                    pending := prior
-                    replacements := search.replacements.insert current rewrite.last }
-        queue := (middle, mid) :: (current, rewrite.last) :: queue
+        let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed⟩
+        match rewrite.output with
+        | .replaceLast replacement =>
+          search := { search.record (found [earlier, middle]) with
+                      pending := prior
+                      replacements := search.replacements.insert current replacement }
+          queue := (current, replacement) :: queue
+        | .keepMiddle replacement =>
+          search := { search.record (found [earlier]) with
+                      pending := prior
+                      replacements := search.replacements.insert current replacement }
+          queue := (middle, mid) :: (current, replacement) :: queue
         continue
     if let (earlier, prev) :: prior := search.pending then
       if let some rewrite := pair prev instr then

@@ -5,10 +5,26 @@ cli="$PWD/build/asmr-opt"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
+check_binaries() {
+    label=$1
+    as --64 -o "$tmp/original.o" "$2"
+    as --64 -o "$tmp/rewritten.o" "$3"
+    for kind in original rewritten; do
+        objcopy -O binary -j .text "$tmp/$kind.o" "$tmp/$kind.text"
+        ld -o "$tmp/$kind" "$tmp/$kind.o"
+        "$tmp/$kind"
+    done
+    original_bytes=$(wc -c < "$tmp/original.text")
+    rewritten_bytes=$(wc -c < "$tmp/rewritten.text")
+    test "$((original_bytes - rewritten_bytes))" -eq "$4"
+    printf '%s .text: %s -> %s bytes; both binaries passed\n' "$label" "$original_bytes" "$rewritten_bytes"
+}
+
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 11
+test "$(wc -l < "$tmp/rules")" -eq 16
 "$cli" scan tests/fixture.s > "$tmp/findings"
 "$cli" scan tests/advanced.s >> "$tmp/findings"
+"$cli" scan tests/mixed-operations.s >> "$tmp/findings"
 while IFS= read -r theorem; do
     grep -q "${theorem#AsmrOpt.}" "$tmp/findings"
 done < "$tmp/rules"
@@ -20,17 +36,7 @@ test "$(grep -c 'movl %edi, %edi' "$tmp/rewritten.s")" -eq 1
 grep -q '^    # duplicate zero extension$' "$tmp/rewritten.s"
 grep -q '^    # asff: allow — intentional self-move test$' "$tmp/rewritten.s"
 
-as --64 -o "$tmp/original.o" tests/fixture.s
-as --64 -o "$tmp/rewritten.o" "$tmp/rewritten.s"
-for kind in original rewritten; do
-    objcopy -O binary -j .text "$tmp/$kind.o" "$tmp/$kind.text"
-    ld -o "$tmp/$kind" "$tmp/$kind.o"
-    "$tmp/$kind"
-done
-original_bytes=$(wc -c < "$tmp/original.text")
-rewritten_bytes=$(wc -c < "$tmp/rewritten.text")
-test "$((original_bytes - rewritten_bytes))" -eq 23
-printf 'Fixture .text: %s -> %s bytes; both binaries passed\n' "$original_bytes" "$rewritten_bytes"
+check_binaries Fixture tests/fixture.s "$tmp/rewritten.s" 23
 
 cat > "$tmp/barriers.s" <<'ASM'
 .text
@@ -84,17 +90,7 @@ grep -qx '    leaq -3(%r8), %r9 # final address' "$tmp/advanced.s"
 grep -qx '    leaq 12(%r9), %r10' "$tmp/advanced.s"
 grep -qx '    notq %r11 # complemented result' "$tmp/advanced.s"
 grep -qx '    bswapq %r12' "$tmp/advanced.s"
-as --64 -o "$tmp/advanced-original.o" tests/advanced.s
-as --64 -o "$tmp/advanced-rewritten.o" "$tmp/advanced.s"
-for kind in original rewritten; do
-    objcopy -O binary -j .text "$tmp/advanced-$kind.o" "$tmp/advanced-$kind.text"
-    ld -o "$tmp/advanced-$kind" "$tmp/advanced-$kind.o"
-    "$tmp/advanced-$kind"
-done
-original_bytes=$(wc -c < "$tmp/advanced-original.text")
-rewritten_bytes=$(wc -c < "$tmp/advanced-rewritten.text")
-test "$((original_bytes - rewritten_bytes))" -eq 16
-printf 'Advanced .text: %s -> %s bytes; both binaries passed\n' "$original_bytes" "$rewritten_bytes"
+check_binaries Advanced tests/advanced.s "$tmp/advanced.s" 16
 
 cat > "$tmp/bounds.s" <<'ASM'
 .text
@@ -145,3 +141,45 @@ test "$(grep -c 'bswapq %rax' "$tmp/bounds.out")" -eq 2
 if grep -q '42(%rax)' "$tmp/bounds.out"; then
     exit 1
 fi
+
+"$cli" rewrite tests/mixed-operations.s > "$tmp/mixed.s"
+"$cli" rewrite "$tmp/mixed.s" > "$tmp/mixed.second"
+cmp "$tmp/mixed.s" "$tmp/mixed.second"
+grep -qx '    # first complement' "$tmp/mixed.s"
+grep -qx '    # reverse bytes' "$tmp/mixed.s"
+grep -qx '    bswapq %rax # retain the reversed result' "$tmp/mixed.s"
+grep -qx '    notq %rbx' "$tmp/mixed.s"
+grep -qx '    leaq -7(%r8), %r8' "$tmp/mixed.s"
+grep -qx '    notq %r9' "$tmp/mixed.s"
+grep -qx '    leaq -8(%r10), %r10' "$tmp/mixed.s"
+check_binaries Mixed-operation tests/mixed-operations.s "$tmp/mixed.s" 36
+
+cat > "$tmp/mixed-bounds.s" <<'ASM'
+.text
+    notq %rax
+    leaq -2147483648(%rax), %rax
+    notq %rax
+    nop
+    leaq -2147483648(%rax), %rax
+    notq %rax
+    leaq 2147483647(%rax), %rax
+    nop
+    notq %rax
+    leaq 7(%rax), %rbx
+    notq %rax
+    nop
+    leaq 2147483647(%rax), %rax
+    notq %rax
+    leaq -1(%rax), %rax
+    nop
+    notq %rax
+    bswapq %rax
+.Lboundary:
+    notq %rax
+    ret
+ASM
+"$cli" rewrite "$tmp/mixed-bounds.s" > "$tmp/mixed-bounds.out"
+test "$(grep -c 'leaq -2147483648(%rax), %rax' "$tmp/mixed-bounds.out")" -eq 3
+test "$(grep -c 'leaq 2147483647(%rax), %rax' "$tmp/mixed-bounds.out")" -eq 1
+test "$(grep -c 'notq %rax' "$tmp/mixed-bounds.out")" -eq 8
+grep -q 'leaq 7(%rax), %rbx' "$tmp/mixed-bounds.out"

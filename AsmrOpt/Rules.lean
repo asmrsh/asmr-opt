@@ -66,9 +66,35 @@ theorem moveBswapToDestination64 (src dst : Reg) (h : src ≠ dst) (s : State) :
   simpa [run, step, moveValue] using
     copyInvolution reverseBytes reverseBytes_involutive src dst h s
 
+theorem dropNotAroundBswap64 (r : Reg) (s : State) :
+    run [.complement r, .bswap r, .complement r] s = run [.bswap r] s := by
+  simp [run, step, reverseBytes_not]
+
+theorem dropBswapAroundNot64 (r : Reg) (s : State) :
+    run [.bswap r, .complement r, .bswap r] s = run [.complement r] s := by
+  simp [run, step, reverseBytes_not, reverseBytes_involutive]
+
+theorem negateLeaBetweenNot64 (r : Reg) (disp : Disp32) (fits : FitsDisp32 (-disp.val))
+    (s : State) :
+    run [.complement r, .lea r r disp, .complement r] s =
+      run [.lea r r ⟨-disp.val, fits⟩] s := by
+  simp [run, step, complement_add_complement, BitVec.ofInt_neg]
+
+theorem dropEqualLeaAroundNot64 (r : Reg) (disp : Disp32) (s : State) :
+    run [.lea r r disp, .complement r, .lea r r disp] s = run [.complement r] s := by
+  simp [run, step, add_complement_add]
+
+theorem fuseLeaAroundNot64 (r : Reg) (a b : Disp32) (fits : FitsDisp32 (b.val - a.val))
+    (s : State) :
+    run [.lea r r a, .complement r, .lea r r b] s =
+      run [.complement r, .lea r r ⟨b.val - a.val, fits⟩] s := by
+  simp [run, step, add_complement_add, BitVec.sub_eq_add_neg, Int.sub_eq_add_neg,
+    BitVec.ofInt_add, BitVec.ofInt_neg]
+
 inductive Rule where
   | selfMov64 | duplicateMov | overwrittenMov | copyBack64 | doubleNot64 | doubleBswap64
   | zeroLea64 | lea64 | movLea64 | notCopy64 | bswapCopy64
+  | notBswap64 | bswapNot64 | notLea64 | equalLeaNot64 | leaNot64
 
 def Rule.theoremName : Rule → String
   | .selfMov64 => "dropSelfMov64"
@@ -82,10 +108,16 @@ def Rule.theoremName : Rule → String
   | .movLea64 => "fuseMovLea64"
   | .notCopy64 => "moveNotToDestination64"
   | .bswapCopy64 => "moveBswapToDestination64"
+  | .notBswap64 => "dropNotAroundBswap64"
+  | .bswapNot64 => "dropBswapAroundNot64"
+  | .notLea64 => "negateLeaBetweenNot64"
+  | .equalLeaNot64 => "dropEqualLeaAroundNot64"
+  | .leaNot64 => "fuseLeaAroundNot64"
 
 def Rule.all : List Rule :=
   [.selfMov64, .duplicateMov, .overwrittenMov, .copyBack64, .doubleNot64, .doubleBswap64,
-   .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64]
+   .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64,
+   .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64]
 
 inductive Retain where
   | neither | first | second | replaceSecond (instruction : Instr)
@@ -171,35 +203,81 @@ def pair (first second : Instr) : Option (PairRewrite first second) :=
     else none
   | _, _ => none
 
-/-- Drop the first instruction, keep the middle one, and replace the last. -/
+/-- The first instruction is erased. The last line receives the new instruction. -/
+inductive TripleOutput where
+  | replaceLast (last : Instr)
+  | keepMiddle (last : Instr)
+
+def TripleOutput.code (middle : Instr) : TripleOutput → List Instr
+  | .replaceLast last => [last]
+  | .keepMiddle last => [middle, last]
+
 structure TripleRewrite (a b c : Instr) where
   rule : Rule
-  last : Instr
-  sound : ∀ s, run [a, b, c] s = run [b, last] s
+  output : TripleOutput
+  sound : ∀ s, run [a, b, c] s = run (output.code b) s
 
 theorem TripleRewrite.fewer {a b c : Instr} (p : TripleRewrite a b c) :
-    [b, p.last].length < [a, b, c].length := by simp
+    (p.output.code b).length < [a, b, c].length := by
+  cases p.output <;> simp [TripleOutput.code]
 
 theorem TripleRewrite.inContext {a b c : Instr} (p : TripleRewrite a b c)
     (before after : List Instr) (s : State) :
-    run (before ++ [a, b, c] ++ after) s = run (before ++ [b, p.last] ++ after) s := by
+    run (before ++ [a, b, c] ++ after) s = run (before ++ p.output.code b ++ after) s := by
   simp only [run_append, p.sound]
 
 def triple (first middle last : Instr) : Option (TripleRewrite first middle last) :=
   match first, middle, last with
   | .complement a, .mov .w64 src dst, .complement b =>
     if operands : a = src ∧ b = src ∧ src ≠ dst then
-      some ⟨.notCopy64, .complement dst, by
+      some ⟨.notCopy64, .keepMiddle (.complement dst), by
         obtain ⟨_, _, h⟩ := operands
         subst a b
         exact moveNotToDestination64 src dst h⟩
     else none
   | .bswap a, .mov .w64 src dst, .bswap b =>
     if operands : a = src ∧ b = src ∧ src ≠ dst then
-      some ⟨.bswapCopy64, .bswap dst, by
+      some ⟨.bswapCopy64, .keepMiddle (.bswap dst), by
         obtain ⟨_, _, h⟩ := operands
         subst a b
         exact moveBswapToDestination64 src dst h⟩
+    else none
+  | .complement a, .bswap r, .complement b =>
+    if same : a = r ∧ b = r then
+      some ⟨.notBswap64, .replaceLast (.bswap r), by
+        obtain ⟨_, _⟩ := same
+        subst a b
+        exact dropNotAroundBswap64 r⟩
+    else none
+  | .bswap a, .complement r, .bswap b =>
+    if same : a = r ∧ b = r then
+      some ⟨.bswapNot64, .replaceLast (.complement r), by
+        obtain ⟨_, _⟩ := same
+        subst a b
+        exact dropBswapAroundNot64 r⟩
+    else none
+  | .complement a, .lea base dst disp, .complement b =>
+    if same : a = base ∧ dst = base ∧ b = base then
+      if fits : FitsDisp32 (-disp.val) then
+        some ⟨.notLea64, .replaceLast (.lea base base ⟨-disp.val, fits⟩), by
+          obtain ⟨_, _, _⟩ := same
+          subst a dst b
+          exact negateLeaBetweenNot64 base disp fits⟩
+      else none
+    else none
+  | .lea base₁ dst₁ a, .complement r, .lea base₂ dst₂ b =>
+    if same : base₁ = r ∧ dst₁ = r ∧ base₂ = r ∧ dst₂ = r then
+      if equal : a = b then
+        some ⟨.equalLeaNot64, .replaceLast (.complement r), by
+          obtain ⟨_, _, _, _⟩ := same
+          subst base₁ dst₁ base₂ dst₂ b
+          exact dropEqualLeaAroundNot64 r a⟩
+      else if fits : FitsDisp32 (b.val - a.val) then
+        some ⟨.leaNot64, .keepMiddle (.lea r r ⟨b.val - a.val, fits⟩), by
+          obtain ⟨_, _, _, _⟩ := same
+          subst base₁ dst₁ base₂ dst₂
+          exact fuseLeaAroundNot64 r a b fits⟩
+      else none
     else none
   | _, _, _ => none
 
