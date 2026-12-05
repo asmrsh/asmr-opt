@@ -24,6 +24,30 @@ theorem dropCopyBack64 (src dst : Reg) (h : src ≠ dst) (s : State) :
   have same : copied.gpr dst = copied.gpr src := by simp [copied, h]
   rw [same, write_self]
 
+theorem dropRepeatedZeroExtend32 (src dst : Reg) (s : State) :
+    run [.mov .w32 src dst, .mov .w32 dst dst] s = run [.mov .w32 src dst] s := by
+  simp [run, step, moveValue_idempotent]
+
+theorem dropZeroExtend32AfterMove (src dst : Reg) (width : Width) (middleSrc middleDst : Reg)
+    (untouched : dst ≠ middleDst) (s : State) :
+    run [.mov .w32 src dst, .mov width middleSrc middleDst, .mov .w32 dst dst] s =
+      run [.mov .w32 src dst, .mov width middleSrc middleDst] s := by
+  let copied := step (.mov .w32 src dst) s
+  let moved := step (.mov width middleSrc middleDst) copied
+  change write moved dst (moveValue .w32 (moved.gpr dst)) = moved
+  have value : moved.gpr dst = moveValue .w32 (s.gpr src) := by
+    simp [moved, copied, step, untouched]
+  rw [value, moveValue_idempotent, ← value, write_self]
+
+theorem swapCopiesWithTemp64 (a b tmp : Reg) (different : a ≠ b ∧ a ≠ tmp ∧ b ≠ tmp) (s : State) :
+    run [.mov .w64 a tmp, .mov .w64 b a, .mov .w64 tmp b] s =
+      run [.mov .w64 a tmp, .exchange a b] s := by
+  obtain ⟨ab, aTmp, bTmp⟩ := different
+  simp only [run, List.foldl_cons, List.foldl_nil, step, moveValue, write, State.mk.injEq, and_true]
+  funext r
+  by_cases ra : r = a <;> by_cases rb : r = b <;>
+    simp_all [swapRegister, Ne.symm ab, Ne.symm aTmp]
+
 theorem dropDoubleNot64 (r : Reg) (s : State) :
     run [.complement r, .complement r] s = run [] s := by
   simp [run, step]
@@ -160,6 +184,7 @@ private theorem sameExchange_step {a b c d : Reg} (same : SameExchange a b c d) 
 
 inductive Rule where
   | selfMov64 | duplicateMov | overwrittenMov | copyBack64 | doubleNot64 | doubleBswap64
+  | repeatedZeroExtend32 | zeroExtendAfterMove32 | swapCopies64
   | zeroLea64 | lea64 | movLea64 | notCopy64 | bswapCopy64
   | notBswap64 | bswapNot64 | notLea64 | equalLeaNot64 | leaNot64
   | emptyStackFrame64 | privateStackPushPop64
@@ -171,6 +196,9 @@ def Rule.theoremName : Rule → String
   | .duplicateMov => "dropDuplicateMov"
   | .overwrittenMov => "dropOverwrittenMov"
   | .copyBack64 => "dropCopyBack64"
+  | .repeatedZeroExtend32 => "dropRepeatedZeroExtend32"
+  | .zeroExtendAfterMove32 => "dropZeroExtend32AfterMove"
+  | .swapCopies64 => "swapCopiesWithTemp64"
   | .doubleNot64 => "dropDoubleNot64"
   | .doubleBswap64 => "dropDoubleBswap64"
   | .zeroLea64 => "dropZeroLea64"
@@ -195,6 +223,7 @@ def Rule.theoremName : Rule → String
 
 def Rule.all : List Rule :=
   [.selfMov64, .duplicateMov, .overwrittenMov, .copyBack64, .doubleNot64, .doubleBswap64,
+   .repeatedZeroExtend32, .zeroExtendAfterMove32, .swapCopies64,
    .zeroLea64, .lea64, .movLea64, .notCopy64, .bswapCopy64,
    .notBswap64, .bswapNot64, .notLea64, .equalLeaNot64, .leaNot64,
    .emptyStackFrame64, .privateStackPushPop64,
@@ -255,6 +284,11 @@ def pair (first second : Instr) : Option (PairRewrite first second) :=
           obtain ⟨rfl, rfl⟩ := sameCopy
           subst dst₂
           exact dropDuplicateMov w₁ src₁ dst₁⟩
+      else if zeroExtend : w₁ = .w32 ∧ w₂ = .w32 ∧ src₂ = dst₁ then
+        some ⟨.repeatedZeroExtend32, .first, by
+          obtain ⟨rfl, rfl, rfl⟩ := zeroExtend
+          subst dst₂
+          exact dropRepeatedZeroExtend32 _ _⟩
       else if independent : src₂ ≠ dst₂ then
         some ⟨.overwrittenMov, .second, by
           subst dst₂
@@ -309,31 +343,51 @@ def pair (first second : Instr) : Option (PairRewrite first second) :=
     else none
   | _, _ => none
 
-/-- The first instruction is erased. The last line receives the new instruction. -/
 inductive TripleOutput where
   | replaceLast (last : Instr)
   | keepMiddle (last : Instr)
+  | keepFirst (last : Instr)
+  | dropLast
 
-def TripleOutput.code (middle : Instr) : TripleOutput → List Instr
+def TripleOutput.code (first middle : Instr) : TripleOutput → List Instr
   | .replaceLast last => [last]
   | .keepMiddle last => [middle, last]
+  | .keepFirst last => [first, last]
+  | .dropLast => [first, middle]
 
 structure TripleRewrite (a b c : Instr) where
   rule : Rule
   output : TripleOutput
-  sound : ∀ s, run [a, b, c] s = run (output.code b) s
+  sound : ∀ s, run [a, b, c] s = run (output.code a b) s
 
 theorem TripleRewrite.fewer {a b c : Instr} (p : TripleRewrite a b c) :
-    (p.output.code b).length < [a, b, c].length := by
+    (p.output.code a b).length < [a, b, c].length := by
   cases p.output <;> simp [TripleOutput.code]
 
 theorem TripleRewrite.inContext {a b c : Instr} (p : TripleRewrite a b c)
     (before after : List Instr) (s : State) :
-    run (before ++ [a, b, c] ++ after) s = run (before ++ p.output.code b ++ after) s := by
+    run (before ++ [a, b, c] ++ after) s = run (before ++ p.output.code a b ++ after) s := by
   simp only [run_append, p.sound]
 
-def triple (first middle last : Instr) : Option (TripleRewrite first middle last) :=
+def triple (first middle last : Instr) (allowXchg : Bool := false) :
+    Option (TripleRewrite first middle last) :=
   match first, middle, last with
+  | .mov .w32 src dst, .mov width midSrc midDst, .mov .w32 lastSrc lastDst =>
+    if same : lastSrc = dst ∧ lastDst = dst ∧ dst ≠ midDst then
+      some ⟨.zeroExtendAfterMove32, .dropLast, by
+        obtain ⟨_, _, untouched⟩ := same
+        subst lastSrc lastDst
+        exact dropZeroExtend32AfterMove src dst width midSrc midDst untouched⟩
+    else none
+  | .mov .w64 a tmp, .mov .w64 b dst, .mov .w64 src out =>
+    if allowXchg && ![a, b, tmp].contains .rsp then
+      if same : dst = a ∧ src = tmp ∧ out = b ∧ a ≠ b ∧ a ≠ tmp ∧ b ≠ tmp then
+        some ⟨.swapCopies64, .keepFirst (.exchange a b), by
+          obtain ⟨_, _, _, different⟩ := same
+          subst dst src out
+          exact swapCopiesWithTemp64 a b tmp different⟩
+      else none
+    else none
   | .complement a, .mov .w64 src dst, .complement b =>
     if operands : a = src ∧ b = src ∧ src ≠ dst then
       some ⟨.notCopy64, .keepMiddle (.complement dst), by

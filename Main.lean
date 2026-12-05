@@ -1,15 +1,16 @@
 import AsmrOpt.Gpu
 import AsmrOpt.Algorithm
+import AsmrOpt.Base64
 
 open AsmrOpt
 open System (FilePath)
 
 private def help : String :=
   "asmr-opt rules          List Lean theorem names\n" ++
-  "asmr-opt scan PATH      Scan a GAS file or a directory of .s files\n" ++
-  "asmr-opt rewrite FILE   Validate and print rewritten GAS source\n" ++
-  "asmr-opt algorithm scan PATH      Scan standalone GAS functions for verified algorithm replacements\n" ++
-  "asmr-opt algorithm rewrite FILE   Validate and print an ABI-equivalent algorithm replacement\n" ++
+  "asmr-opt scan PATH [--allow-xchg]      Scan a GAS file or a directory of .s files\n" ++
+  "asmr-opt rewrite FILE [--allow-xchg]   Validate and print rewritten GAS source\n" ++
+  "asmr-opt algorithm scan PATH      Find verified replacements for supported GAS functions and macros\n" ++
+  "asmr-opt algorithm rewrite FILE   Validate and print a declared algorithm replacement\n" ++
   "asmr-opt discover PATH [--fragments] [--gpu] [--exhaustive] [--files-from]   Search windows and print Lean certificates\n"
 
 private def readSource (file : FilePath) : IO String := do
@@ -20,9 +21,9 @@ private def readSource (file : FilePath) : IO String := do
     throw <| IO.userError "NUL bytes are unsupported"
   return source
 
-private def load (file : FilePath) : IO (String × Result) := do
+private def load (file : FilePath) (allowXchg : Bool) : IO (String × Result) := do
   let source ← readSource file
-  let result ← IO.ofExcept (optimize source)
+  let result ← IO.ofExcept (optimize source allowXchg)
   return (source, result)
 
 -- Run the reader concurrently so GNU as cannot block on a full stderr pipe.
@@ -39,8 +40,8 @@ private def assemble (source : String) : IO Unit := do
     throw <| IO.userError (trim errors)
   IO.ofExcept written
 
-private def scanFile (file : FilePath) : IO Nat := do
-  let (source, result) ← load file
+private def scanFile (allowXchg : Bool) (file : FilePath) : IO Nat := do
+  let (source, result) ← load file allowXchg
   assemble source
   for match' in result.findings do
     let stack := if match'.stackBytes == 0 then "" else s!"  -{match'.stackBytes} B stack"
@@ -73,18 +74,36 @@ private partial def scanDir (dir : FilePath) (extensions : List String)
     | _ => pure ()
   return (scanned, skipped, removed)
 
-private def loadAlgorithm (source : String) : IO (Option Algorithm.Finding) := do
-  let some hit := Algorithm.find source | return none
-  discard (IO.ofExcept (parseSource source))
+private structure AlgorithmHit where
+  symbol : String
+  first : Nat
+  last : Nat
+  declared : Bool
+  marker : String
+  forward : Lean.Name
+  reverse : Lean.Name
+  cost : String
+  output : String
+
+private def loadAlgorithm (source : String) : IO (Option AlgorithmHit) := do
+  if let some hit := Algorithm.find source then
+    discard (IO.ofExcept (parseSource source))
+    assemble source
+    assemble hit.output
+    return some ⟨hit.symbol, hit.first, hit.last, hit.declaresABI, hit.rule.marker,
+      hit.rule.forward, hit.rule.reverse, hit.rule.cost, hit.output⟩
+  let some hit := Base64.find source | return none
   assemble source
   assemble hit.output
-  return some hit
+  return some ⟨"b64_encode6", hit.first, hit.last, hit.declared, Base64.marker,
+    `AsmrOpt.Base64.scalarToVectorEncode6, `AsmrOpt.Base64.vectorToScalarEncode6,
+    Base64.cost, hit.output⟩
 
 private def scanAlgorithm (file : FilePath) : IO Nat := do
   let some hit ← loadAlgorithm (← readSource file) | return 0
-  IO.println s!"{file}:{hit.first}-{hit.last}  {hit.symbol}  AsmrOpt.Algorithm.repeatedAddToMultiply"
-  IO.println "  reverse: AsmrOpt.Algorithm.multiplyToRepeatedAdd; dynamic instructions: 4 + 3*n → 3"
-  unless hit.declaresABI do IO.println "  rewrite requires # asmr-opt: sysv-u64-mul"
+  IO.println s!"{file}:{hit.first}-{hit.last}  {hit.symbol}  {hit.forward}"
+  IO.println s!"  reverse: {hit.reverse}; dynamic instructions: {hit.cost}"
+  unless hit.declared do IO.println s!"  rewrite requires {hit.marker}"
   return 1
 
 private def discoverFile (fragments bidirectional : Bool) (next : IO.Ref Nat)
@@ -173,18 +192,21 @@ def main (args : List String) : IO UInt32 := do
       let source ← readSource file
       let some hit ← loadAlgorithm source
         | throw <| IO.userError "no supported algorithm found"
-      unless hit.declaresABI do
-        throw <| IO.userError "rewrite requires # asmr-opt: sysv-u64-mul"
+      unless hit.declared do
+        throw <| IO.userError s!"rewrite requires {hit.marker}"
       IO.print hit.output
-    | ["scan", path] =>
+    | "scan" :: path :: flags =>
+      unless flags.isEmpty || flags == ["--allow-xchg"] do
+        throw <| IO.userError "expected scan PATH [--allow-xchg]"
+      let scan := scanFile (!flags.isEmpty)
       let file := FilePath.mk path
       match (← file.symlinkMetadata).type with
       | .dir =>
-        let (scanned, skipped, removed) ← scanDir file ["s"] scanFile
+        let (scanned, skipped, removed) ← scanDir file ["s"] scan
         IO.eprintln s!"{scanned} file(s) scanned, {skipped} skipped, {removed} removable instruction(s)"
         if scanned == 0 && skipped > 0 then return 2
       | .file =>
-        let removed ← scanFile file
+        let removed ← scan file
         IO.eprintln s!"{removed} removable instruction(s)"
       | _ => throw <| IO.userError "expected a regular file or directory"
     | "discover" :: path :: flags =>
@@ -206,11 +228,13 @@ def main (args : List String) : IO UInt32 := do
           if exhaustive then IO.eprintln (← totals.get).line
           return status
       return ← discoverPath path fragments fromManifest false (fun lines => pure (Discovery.scan lines))
-    | ["rewrite", path] =>
+    | "rewrite" :: path :: flags =>
+      unless flags.isEmpty || flags == ["--allow-xchg"] do
+        throw <| IO.userError "expected rewrite FILE [--allow-xchg]"
       let file := FilePath.mk path
       unless (← file.symlinkMetadata).type == .file do
         throw <| IO.userError "expected a regular file"
-      let (source, result) ← load file
+      let (source, result) ← load file (!flags.isEmpty)
       assemble source
       if result.removed > 0 then assemble result.output
       IO.print result.output

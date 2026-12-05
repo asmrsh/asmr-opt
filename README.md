@@ -72,6 +72,9 @@ lake env lean -DwarningAsError=true build/CorpusProofs.lean
 | 重复复制 | 保留两条相同 `movq` 或 `movl` 中的第一条 | `dropDuplicateMov` | 同宽复制的幂等性，[PeepHole Optimizer 规则表](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
 | 覆盖前一次复制 | 连续写同一目的寄存器，且后一次的源独立于该目的寄存器时，保留后一次 | `dropOverwrittenMov` | 死复制消除，[LLVM MachineCopyPropagation](https://www.llvm.org/doxygen/MachineCopyPropagation_8cpp_source.html#l01018) |
 | 64 位复制回源 | `movq a, b; movq b, a` 保留第一条 | `dropCopyBack64` | 反向复制保持源寄存器的值，[PeepHole Optimizer 规则表](https://github.com/dheerajchandra28/PeepHole_optimizer/blob/a1dc41a8bb132b051867a81bf710701b8eaff68d/README.md#L21-L23) |
+| 删除重复清高位 | `movl a32, b32; movl b32, b32` 保留第一条 | `dropRepeatedZeroExtend32` | 第一次 32 位写入已清零目的寄存器的高 32 位 |
+| 跨复制删除重复清高位 | `movl a32, b32; mov c, d; movl b32, b32` 保留前两条，要求中间复制的目的不是 `b` | `dropZeroExtend32AfterMove` | 中间的 32 位或 64 位复制保持 `b`；在 ripgrep 生成的汇编中命中 |
+| 保留临时值并交换 | `movq a, t; movq b, a; movq t, b` → `movq a, t; xchgq a, b`，要求三个不同的通用寄存器且不涉及 `%rsp` | `swapCopiesWithTemp64` | 交换后保留 `t = a` 的入口值；在 ASFF、fd、ripgrep 和 zoxide 中命中 |
 | 两次按位取反 | 删除同一寄存器上的两条 `notq` | `dropDoubleNot64` | 双重取反恒等式，[Lean 位向量引理](https://lean-lang.org/doc/api/Init/Data/BitVec/Lemmas.html#BitVec.not_not) |
 | 两次字节反转 | 删除同一寄存器上的两条 `bswapq` | `dropDoubleBswap64` | 两次字节反转恢复原值，[LLVM IR 化简](https://llvm.org/doxygen/InstructionSimplify_8cpp_source.html#l06777) |
 | 零位移自写回 | 删除 `leaq (r), r` | `dropZeroLea64` | 零位移地址恒等，[AMD 优化指南中的 32 位示例](https://kib.kiev.ua/x86docs/AMD/Optimization/22007J-Athlon_code_optimization_guide.pdf#page=81) |
@@ -94,6 +97,10 @@ lake env lean -DwarningAsError=true build/CorpusProofs.lean
 | 交换之间的取反 | `xchgq a, b; notq r; xchgq a, b` → `notq r'`，其中 `r'` 是交换前与 `r` 对应的寄存器 | `fuseExchangeAroundNot64` | 置换共轭将一元操作移到原寄存器 |
 | 交换之间的字节反转 | `xchgq a, b; bswapq r; xchgq a, b` → `bswapq r'`，其中 `r'` 是交换前与 `r` 对应的寄存器 | `fuseExchangeAroundBswap64` | 同一置换共轭恒等式 |
 
+对于 `movq a, b; movq b, a; movq c, b`，改写会先应用 `dropCopyBack64`，再应用 `dropOverwrittenMov`。当 `c ≠ b` 时结果只剩 `movq c, b`。
+
+`scan PATH --allow-xchg` 和 `rewrite FILE --allow-xchg` 启用从复制序列引入 `xchgq` 的规则。它缩短机器码，运行时间取决于微架构和依赖链。现有基准在 ASFF 混合输入上观察到这类替换可能变慢。
+
 `notq` / `leaq` 规则在 64 位模 $2^{64}$ 算术下使用 $\sim(\sim x+k)=x-k$ 和 $\sim(x+a)+b=\sim x+(b-a)$。生成新的 `leaq` 时，先在整数上计算 `-k` 或 `b-a`，结果必须在 `[-2147483648, 2147483647]` 内。位移超出范围时保留原序列。比如 `k = INT32_MIN` 时，`-k` 无法编码；两条等位移的 `leaq` 仍能直接抵消，因为替换只保留 `notq`。
 
 [指令模型](AsmrOpt/Model.lean)用 64 位位向量表示寄存器，`movl` 的写入会清零目的寄存器的高 32 位。普通规则对任意初始通用寄存器、RFLAGS 和数据内存状态证明等价。私有临时槽规则证明寄存器、RFLAGS 以及临时槽之外的每一个内存字节相等。匹配器返回的每个替换都携带证明，两条和三条指令的匹配还证明了指令数减少。字节反转的位向量恒等式由 Lean 的 `bv_decide` 检查。指令语义依据 [Intel 指令集手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。
@@ -107,11 +114,44 @@ lake env lean -DwarningAsError=true build/CorpusProofs.lean
 ```sh
 build/asmr-opt algorithm scan tests/repeated-add.s
 build/asmr-opt algorithm rewrite tests/repeated-add.s > build/multiply.s
+build/asmr-opt algorithm rewrite tests/trailing-zeros.s > build/ctz.s
+build/asmr-opt algorithm rewrite tests/population-count.s > build/popcnt.s
 ```
 
-首条规则把循环累加 `n` 次的无符号 64 位乘法换成 `movq`、`imulq`、`ret`。Lean 对任意两个 64 位输入证明循环终止及返回值双向等价，包括低 64 位回绕。原函数执行 `4 + 3n` 条指令，改写后固定执行 3 条，均计入 `ret`。证明见 [Algorithm.lean](AsmrOpt/Algorithm.lean)。
+搜索窗口内的短序列借鉴了 GNU Superopt 的有界枚举。整函数规则从循环的返回值出发，尝试用标量指令直接计算，再用 Lean 证明等价。对照 [GNU Superopt](https://ftp.gnu.org/gnu/superopt/) 和 [Souper](https://github.com/google/souper)。
 
-扫描器识别 [示例](tests/repeated-add.s) 中的独立单函数 GAS 文件、固定指令和内部数字标签。可以扫描目录，实际改写要求文件声明 `# asmr-opt: sysv-u64-mul`。按该调用约定，`%rdi` 和 `%rsi` 是输入，`%rax` 返回低 64 位，`%rsi` 和算术标志可被覆盖。其他通用寄存器和数据内存保持一致。CLI 汇编校验两版源码。Lean 检查受支持指令与控制流的模型以及调用结果，GNU as 和真实机器的指令语义属于验证边界。
+| 原算法 | 替换 | 动态指令数（含 `ret`） | Lean 正向定理 |
+| --- | --- | --- | --- |
+| 循环累加 `n` 次 | `movq`、`imulq` | `4 + 3n` → 3 | `repeatedAddToMultiply` |
+| 右移直到最低位为 1 | `bsfq`、`movl`、`cmovzq` | 零输入 4 条，其他输入 `7 + 5·ctz(x)` 条 → 4 | `trailingLoopToBsf` |
+| 右移并用 `adcq` 累加移出的位 | `popcntq` | `4 + 4·bit_length(x)` → 2 | `populationLoopToPopcnt` |
+| 无符号除以 1000 | 先右移 3 位，再取乘积高 64 位并右移 4 位 | 5 → 7 | `divide1000ToMultiplyHigh` |
+| 无符号除以 1,000,000 | 取乘积高 64 位并右移 18 位 | 5 → 6 | `divideMillionToMultiplyHigh` |
+
+扫描器匹配独立单函数 GAS 文件中的固定指令序列和内部数字标签。实际改写要求独立注释声明调用约定。
+
+- `# asmr-opt: sysv-u64-mul` 以 `%rdi`、`%rsi` 为输入，返回低 64 位乘积，允许覆盖 `%rsi`。
+- `# asmr-opt: sysv-u64-ctz` 以 `%rdi` 为输入，零输入返回 64。Lean 对零输入时 `BSF` 目的寄存器的任意值证明 `CMOVZ` 都会得到 64。
+- `# asmr-opt: sysv-u64-popcnt` 以 `%rdi` 为输入，同时声明部署目标支持 `POPCNT`，由调用方保证该 CPU 特性。
+- `# asmr-opt: sysv-u64-quotient-1000` 和 `# asmr-opt: sysv-u64-quotient-1000000` 以 `%rdi` 为被除数，只返回商，允许覆盖 `%rcx` 和 `%rdx`。匹配形状为 `movq %rdi,%rax; xorq %rdx,%rdx; movq $除数,%rcx; divq %rcx; ret`。
+
+这些规则都在 `%rax` 返回结果，允许改写算术标志。两条位计数规则还允许覆盖 `%rdi`。Lean 对全部 64 位输入证明循环终止、返回值双向等价，以及其余通用寄存器和数据内存等价。定值除法还证明原指令的商能放进 64 位寄存器。CLI 验证两版源码可汇编，证明覆盖 x86-64 指令和控制流的模型。扫描会报告两个方向的定理，`make check` 检查规则表中每条定理的公理依赖。证明见 [Algorithm.lean](AsmrOpt/Algorithm.lean)。
+
+## Base64 批量编码
+
+`algorithm scan` 也识别 `b64_encode6 input, out` 的完整标量宏。改写后用 `PDEP` 拆出 8 个六位索引，用 SSSE3 转成标准 Base64 字符，再一次写出 8 字节。每次宏展开从 40 条指令减到 16 条。Lean 证明对所有 64 位输入字和标准字母表，改写前后每个内存字节相同。见 [Base64.lean](AsmrOpt/Base64.lean)。
+
+```sh
+build/asmr-opt algorithm scan tests/base64-encode6.s
+build/asmr-opt algorithm rewrite tests/base64-encode6.s > build/base64-encode6.s
+```
+
+改写要求 `.macro` 上一行有独立注释 `# asmr-opt: base64-rfc4648-bmi2-ssse3`。这声明目标 CPU 支持 BMI2 和 SSSE3，且每次宏展开均满足以下条件。
+
+- 输入和输出分别有 8 字节普通内存可读和可写，允许一次非对齐的 8 字节写入。输出不与字母表或生成的只读常量重叠，调用方只观察宏结束时的写入结果。
+- `out` 是独立于代码位置的固定字节位移。
+- `3(%r10)` 开始的 64 字节是只读的 RFC 4648 标准字母表。
+- `%r14`、`%r15`、`%rbp`、`%xmm0` 至 `%xmm2` 和算术标志在宏之后可以覆盖。
 
 ## 栈空间
 

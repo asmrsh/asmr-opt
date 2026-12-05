@@ -228,7 +228,7 @@ private def locateFrame (inside : List (Nat × Instr)) :
   | (index, .stackAdjust enter) :: prior => some (index, enter, inside, prior)
   | entry :: prior => locateFrame (entry :: inside) prior
 
-private def visit (current : Nat) (instr : Instr) (initial : Search) : Search := Id.run do
+private def visit (current : Nat) (instr : Instr) (initial : Search) (allowXchg : Bool) : Search := Id.run do
   -- Replay changed instructions so a new match can consume the rewritten suffix.
   -- A rewrite reduces the combined queue and stack length.
   let mut queue := [(current, instr)]
@@ -257,7 +257,7 @@ private def visit (current : Nat) (instr : Instr) (initial : Search) : Search :=
       search := search.record ⟨rewrite.rule, current + 1, current + 1, [current], 0⟩
       continue
     if let (middle, mid) :: (earlier, prev) :: prior := search.pending then
-      if let some rewrite := triple prev mid instr then
+      if let some rewrite := triple prev mid instr allowXchg then
         let found removed : Finding := ⟨rewrite.rule, earlier + 1, current + 1, removed, 0⟩
         match rewrite.output with
         | .replaceLast replacement =>
@@ -270,6 +270,13 @@ private def visit (current : Nat) (instr : Instr) (initial : Search) : Search :=
                       pending := prior
                       replacements := search.replacements.insert current replacement }
           queue := (middle, mid) :: (current, replacement) :: queue
+        | .keepFirst replacement =>
+          search := { search.record (found [middle]) with
+                      pending := (earlier, prev) :: prior
+                      replacements := search.replacements.insert current replacement }
+          queue := (current, replacement) :: queue
+        | .dropLast =>
+          search := search.record (found [current])
         continue
     if let (earlier, prev) :: prior := search.pending then
       if let some rewrite := pair prev instr then
@@ -303,7 +310,7 @@ structure Result where
   findings : Array Finding
   removed : Nat
 
-def optimize (text : String) : Except String Result := do
+def optimize (text : String) (allowXchg : Bool := false) : Except String Result := do
   let lines ← parseSource text
   let mut search : Search := {}
   for index in [:lines.size] do
@@ -311,7 +318,7 @@ def optimize (text : String) : Except String Result := do
     if let some instr := line.instruction then
       if line.privateStack then
         search := { search with privatePushes := search.privatePushes.insert index }
-      search := visit index instr search
+      search := visit index instr search allowXchg
     else if !line.transparent then
       search := { search with pending := [] }
   let mut output := #[]

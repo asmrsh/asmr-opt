@@ -21,12 +21,13 @@ check_binaries() {
 }
 
 "$cli" rules > "$tmp/rules"
-test "$(wc -l < "$tmp/rules")" -eq 25
+test "$(wc -l < "$tmp/rules")" -eq 28
 "$cli" scan tests/fixture.s > "$tmp/findings"
 "$cli" scan tests/advanced.s >> "$tmp/findings"
 "$cli" scan tests/mixed-operations.s >> "$tmp/findings"
 "$cli" scan tests/stack.s >> "$tmp/findings"
 "$cli" scan tests/exchange.s >> "$tmp/findings"
+"$cli" scan tests/corpus-copies.s --allow-xchg >> "$tmp/findings"
 while IFS= read -r theorem; do
     grep -q "${theorem#AsmrOpt.}" "$tmp/findings"
 done < "$tmp/rules"
@@ -258,6 +259,19 @@ grep -qx '    notq %r8' "$tmp/exchange.s"
 grep -qx '    bswapq %r8' "$tmp/exchange.s"
 check_binaries Exchange tests/exchange.s "$tmp/exchange.s" 28
 
+"$cli" rewrite tests/corpus-copies.s > "$tmp/corpus-default.s"
+"$cli" rewrite tests/corpus-copies.s --allow-xchg > "$tmp/corpus-xchg.s"
+grep -qx '    # adjacent zero extension' "$tmp/corpus-default.s"
+grep -qx '    # zero extension after independent move' "$tmp/corpus-default.s"
+grep -qx '    movl %ecx, %ecx # high bits were restored by the intervening write' "$tmp/corpus-default.s"
+grep -qx '    movq %r11, %r10 # its comment survives' "$tmp/corpus-default.s"
+grep -qx '    # its comment survives' "$tmp/corpus-xchg.s"
+grep -qx '    xchgq %r10, %r11' "$tmp/corpus-xchg.s"
+"$cli" rewrite "$tmp/corpus-xchg.s" --allow-xchg > "$tmp/corpus-xchg.second"
+cmp "$tmp/corpus-xchg.s" "$tmp/corpus-xchg.second"
+check_binaries Corpus-default tests/corpus-copies.s "$tmp/corpus-default.s" 12
+check_binaries Corpus-xchg tests/corpus-copies.s "$tmp/corpus-xchg.s" 15
+
 "$cli" algorithm scan tests > "$tmp/algorithms"
 grep -q 'repeated-add.s:.*AsmrOpt.Algorithm.repeatedAddToMultiply' "$tmp/algorithms"
 grep -q 'AsmrOpt.Algorithm.multiplyToRepeatedAdd' "$tmp/algorithms"
@@ -299,6 +313,181 @@ for edit in '/sysv-u64-mul/d' 's/jnz 1b/jnz 2b/' 's/addq %rdi, %rax/addq %rsi, %
     fi
     test ! -s "$tmp/rejected"
 done
+
+grep -q 'trailing-zeros.s:.*AsmrOpt.Algorithm.trailingLoopToBsf' "$tmp/algorithms"
+grep -q 'AsmrOpt.Algorithm.bsfToTrailingLoop' "$tmp/algorithms"
+grep -q 'population-count.s:.*AsmrOpt.Algorithm.populationLoopToPopcnt' "$tmp/algorithms"
+grep -q 'AsmrOpt.Algorithm.popcntToPopulationLoop' "$tmp/algorithms"
+"$cli" algorithm rewrite tests/trailing-zeros.s > "$tmp/bsf.s"
+"$cli" algorithm rewrite tests/population-count.s > "$tmp/popcnt.s"
+grep -qx '    bsfq %rdi, %rax' "$tmp/bsf.s"
+grep -qx '    cmovzq %rdi, %rax' "$tmp/bsf.s"
+grep -qx '    popcntq %rdi, %rax' "$tmp/popcnt.s"
+for source in tests/trailing-zeros.s tests/population-count.s; do
+    for edit in '/asmr-opt:/d' 's/jz 2f/jnz 2f/' 's/shrq \$1/shrq $2/'; do
+        sed "$edit" "$source" > "$tmp/bit-loop-near-match.s"
+        if "$cli" algorithm rewrite "$tmp/bit-loop-near-match.s" > "$tmp/rejected" 2>/dev/null; then
+            printf 'Accepted a near match for bit loop replacement\n' >&2
+            exit 1
+        fi
+        test ! -s "$tmp/rejected"
+    done
+done
+as --64 -o "$tmp/trailing-loop.o" tests/trailing-zeros.s
+as --64 -o "$tmp/population-loop.o" tests/population-count.s
+as --64 -o "$tmp/bsf.o" "$tmp/bsf.s"
+as --64 -o "$tmp/popcnt.o" "$tmp/popcnt.s"
+objcopy --redefine-sym asmr_trailing_loop=asmr_bsf "$tmp/bsf.o"
+objcopy --redefine-sym asmr_population_loop=asmr_popcnt "$tmp/popcnt.o"
+cat > "$tmp/bit-loops.c" <<'EOF'
+#include <stdint.h>
+
+extern uint64_t asmr_trailing_loop(uint64_t);
+extern uint64_t asmr_bsf(uint64_t);
+extern uint64_t asmr_population_loop(uint64_t);
+extern uint64_t asmr_popcnt(uint64_t);
+
+static int check(uint64_t x, int has_popcnt) {
+    unsigned ctz = x ? __builtin_ctzll(x) : 64;
+    unsigned count = __builtin_popcountll(x);
+    return asmr_trailing_loop(x) == ctz && asmr_bsf(x) == ctz &&
+        asmr_population_loop(x) == count && (!has_popcnt || asmr_popcnt(x) == count);
+}
+
+int main(void) {
+    int has_popcnt = __builtin_cpu_supports("popcnt");
+    if (!check(0, has_popcnt) || !check(UINT64_MAX, has_popcnt)) return 1;
+    for (unsigned bit = 0; bit < 64; bit++) {
+        uint64_t one = UINT64_C(1) << bit;
+        if (!check(one, has_popcnt) || !check(~one, has_popcnt)) return 1;
+    }
+    uint64_t x = UINT64_C(0x87654321abcdef01);
+    for (unsigned i = 0; i < 4096; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if (!check(x, has_popcnt)) return 1;
+    }
+    return 0;
+}
+EOF
+cc -o "$tmp/bit-loops" "$tmp/bit-loops.c" "$tmp/trailing-loop.o" "$tmp/population-loop.o" \
+    "$tmp/bsf.o" "$tmp/popcnt.o"
+"$tmp/bit-loops"
+
+for divisor in 1000 1000000; do
+    cat > "$tmp/divide-$divisor.s" <<EOF
+# asmr-opt: sysv-u64-quotient-$divisor
+.text
+.globl divide_$divisor
+.type divide_$divisor, @function
+divide_$divisor:
+    movq %rdi, %rax
+    xorq %rdx, %rdx
+    movq \$$divisor, %rcx
+    divq %rcx
+    ret
+.size divide_$divisor, .-divide_$divisor
+.section .note.GNU-stack,"",@progbits
+EOF
+    "$cli" algorithm scan "$tmp/divide-$divisor.s" > "$tmp/divide-$divisor.scan"
+    "$cli" algorithm rewrite "$tmp/divide-$divisor.s" > "$tmp/reciprocal-$divisor.s"
+    grep -qx '    mulq %rcx' "$tmp/reciprocal-$divisor.s"
+    as --64 -o "$tmp/divide-$divisor.o" "$tmp/divide-$divisor.s"
+    as --64 -o "$tmp/reciprocal-$divisor.o" "$tmp/reciprocal-$divisor.s"
+    objcopy --redefine-sym "divide_$divisor=reciprocal_$divisor" "$tmp/reciprocal-$divisor.o"
+    for edit in '/asmr-opt:/d' 's/xorq %rdx/xorq %rsi/' 's/divq %rcx/idivq %rcx/'; do
+        sed "$edit" "$tmp/divide-$divisor.s" > "$tmp/division-near-match.s"
+        if "$cli" algorithm rewrite "$tmp/division-near-match.s" > "$tmp/rejected" 2>/dev/null; then
+            printf 'Accepted a near match for reciprocal division\n' >&2
+            exit 1
+        fi
+        test ! -s "$tmp/rejected"
+    done
+done
+grep -q 'AsmrOpt.Algorithm.divide1000ToMultiplyHigh' "$tmp/divide-1000.scan"
+grep -q 'AsmrOpt.Algorithm.multiplyHighToDivide1000' "$tmp/divide-1000.scan"
+grep -q 'AsmrOpt.Algorithm.divideMillionToMultiplyHigh' "$tmp/divide-1000000.scan"
+grep -q 'AsmrOpt.Algorithm.multiplyHighToDivideMillion' "$tmp/divide-1000000.scan"
+cat > "$tmp/division.c" <<'EOF'
+#include <stdint.h>
+
+typedef uint64_t (*Divide)(uint64_t);
+extern uint64_t divide_1000(uint64_t), reciprocal_1000(uint64_t);
+extern uint64_t divide_1000000(uint64_t), reciprocal_1000000(uint64_t);
+
+static int check(uint64_t divisor, Divide original, Divide replacement) {
+    uint64_t last = UINT64_MAX / divisor * divisor;
+    uint64_t edges[] = {0, 1, divisor - 1, divisor, divisor + 1, last - 1, last, last + 1, UINT64_MAX};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        uint64_t x = edges[i], expected = x / divisor;
+        if (original(x) != expected || replacement(x) != expected) return 1;
+    }
+    uint64_t x = UINT64_C(0x87654321abcdef01);
+    for (unsigned i = 0; i < 4096; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if (original(x) != replacement(x)) return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    return check(1000, divide_1000, reciprocal_1000) ||
+           check(1000000, divide_1000000, reciprocal_1000000);
+}
+EOF
+cc -o "$tmp/division" "$tmp/division.c" "$tmp/divide-1000.o" "$tmp/reciprocal-1000.o" \
+    "$tmp/divide-1000000.o" "$tmp/reciprocal-1000000.o"
+"$tmp/division"
+
+grep -q 'base64-encode6.s:.*AsmrOpt.Base64.scalarToVectorEncode6' "$tmp/algorithms"
+grep -q 'AsmrOpt.Base64.vectorToScalarEncode6' "$tmp/algorithms"
+"$cli" algorithm rewrite tests/base64-encode6.s > "$tmp/base64-simd.s"
+grep -qx '    pdepq %r15, %r14, %r14' "$tmp/base64-simd.s"
+grep -qx '    pshufb %xmm1, %xmm2' "$tmp/base64-simd.s"
+for edit in '/asmr-opt:/d' 's/shrq \$52/shrq $51/' 's/(\\out+7)/(\\out+6)/'; do
+    sed "$edit" tests/base64-encode6.s > "$tmp/base64-near-match.s"
+    if "$cli" algorithm rewrite "$tmp/base64-near-match.s" > "$tmp/rejected" 2>/dev/null; then
+        printf 'Accepted a near match for Base64 macro replacement\n' >&2
+        exit 1
+    fi
+    test ! -s "$tmp/rejected"
+done
+as --64 -o "$tmp/base64-scalar.o" tests/base64-encode6.s
+as --64 -o "$tmp/base64-simd.o" "$tmp/base64-simd.s"
+objcopy --redefine-sym asmr_base64_encode6=asmr_base64_simd "$tmp/base64-simd.o"
+cat > "$tmp/base64.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+
+extern void asmr_base64_encode6(const uint8_t *, uint8_t *);
+extern void asmr_base64_simd(const uint8_t *, uint8_t *);
+
+int main(void) {
+    const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int has_vector = __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("ssse3");
+    uint64_t x = UINT64_C(0x87654321abcdef01);
+    for (unsigned i = 0; i < 4096; i++) {
+        uint8_t in[9], expected[10] = {0}, scalar[10] = {0}, simd[10] = {0};
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for (unsigned j = 0; j < 8; j++) in[j + 1] = (uint8_t)(x >> (56 - j * 8));
+        for (unsigned j = 0; j < 8; j++) expected[j + 1] = alphabet[(x >> (58 - j * 6)) & 63];
+        asmr_base64_encode6(in + 1, scalar);
+        if (memcmp(expected, scalar, sizeof(expected))) return 1;
+        if (has_vector) {
+            asmr_base64_simd(in + 1, simd);
+            if (memcmp(expected, simd, sizeof(expected))) return 1;
+        }
+    }
+    return 0;
+}
+EOF
+cc -o "$tmp/base64" "$tmp/base64.c" "$tmp/base64-scalar.o" "$tmp/base64-simd.o"
+"$tmp/base64"
 
 cat > "$tmp/exchange-boundaries.s" <<'ASM'
 .text
