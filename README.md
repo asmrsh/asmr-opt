@@ -1,5 +1,9 @@
 # asmr-opt
 
+<!-- readmeter:views -->
+![README](https://github.com/LIghtJUNction/gh-readmeter/releases/download/portfolio-readmeters/repo-1483951248.gif)![README views (estimated)](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2FLIghtJUNction%2Fgh-readmeter%2Freleases%2Fassets%2F872106715&query=%24.download_count&label=README%20%E6%9F%A5%E7%9C%8B%E6%AC%A1%E6%95%B0%EF%BC%88%E4%BC%B0%E7%AE%97%EF%BC%89&style=flat-square&labelColor=24292f&color=087f70)
+<!-- /readmeter:views -->
+
 用 Lean 证明 x86-64 局部指令序列等价，再扫描和改写 GNU as AT&T 源码。ASMR 构建零 libc 的入口程序，入口执行同目录的 Lean 核心。匹配器和证明一起编译。
 
 ## 构建与运行
